@@ -1400,11 +1400,11 @@ class Client(AbstractAsyncContextManager["Client"]):
         if not self._connection.is_connected():
             return
 
-        await self._connection.write(b"".join(self._pending_messages))
-
-        self._pending_messages.clear()
+        pending, self._pending_messages = self._pending_messages, []
         self._pending_bytes = 0
-
+        
+        await self._connection.write(b"".join(pending))
+        
     async def _ping(self) -> None:
         """Send a PING to the server."""
         self._pong_waker.clear()

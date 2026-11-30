@@ -137,9 +137,6 @@ class CallbackTest(unittest.TestCase):
         class MismatchMessage:
             headers = {nats.js.api.Header.LAST_CONSUMER: "1"}
 
-            def _get_metadata_fields(self, metadata):
-                return ["", "", "", "", "", "2", "3"]
-
         nc._error_cb = bad_error_cb
         jsi = JetStreamContext._JSI(
             js=nc.jetstream(),
@@ -150,7 +147,7 @@ class CallbackTest(unittest.TestCase):
             sub=None,
             ccreq=None,
         )
-        jsi._cmeta = "metadata"
+        jsi._cmeta = "$JS.ACK.stream.consumer.1.2.3.1700000000000000000.0"
 
         with self.assertLogs("nats.aio.client", level="ERROR"):
             await jsi.check_for_sequence_mismatch(MismatchMessage())

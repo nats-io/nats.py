@@ -4563,6 +4563,18 @@ class KVTest(SingleJetStreamServerTestCase):
         await nc.close()
 
     @async_test
+    async def test_kv_placement(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+
+        placement = nats.js.api.Placement(tags=["kv"])
+        await js.create_key_value(bucket="TEST_PLACEMENT", placement=placement)
+        sinfo = await js.stream_info("KV_TEST_PLACEMENT")
+        assert sinfo.config.placement == placement
+
+        await nc.close()
+
+    @async_test
     async def test_kv_republish(self):
         errors = []
 

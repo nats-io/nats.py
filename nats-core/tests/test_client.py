@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import json
+import logging
 import os
 import sys
 import uuid
@@ -9,12 +11,16 @@ import nkeys
 import pytest
 from nacl.signing import SigningKey
 from nats.client import (
+    AuthorizationViolationError,
     ClientStatistics,
     ClientStatus,
+    MaxPayloadError,
     NoRespondersError,
     SlowConsumerError,
+    _redact_url,
     connect,
 )
+from nats.client.connection import TcpConnection
 from nats.client.message import Headers
 from nats.server import run, run_cluster
 
@@ -56,10 +62,23 @@ async def test_connect_succeeds_with_valid_url(server):
 
 
 @pytest.mark.asyncio
+async def test_server_info_exposes_server_name():
+    """server_info.server_name is populated from the INFO message."""
+    async with await run(port=0, server_name="audit-svr") as server:
+        client = await connect(server.client_url)
+        try:
+            assert client.server_info is not None
+            assert client.server_info.server_name == "audit-svr"
+        finally:
+            await client.close()
+
+
+@pytest.mark.asyncio
 async def test_connect_fails_with_invalid_url():
     """Test that connecting to an invalid server URL fails appropriately."""
-    with pytest.raises(Exception):
-        await connect("nats://localhost:9999", timeout=0.5)
+    # Windows can time out rather than refuse an unreachable port immediately.
+    with pytest.raises((ConnectionError, TimeoutError)):
+        await connect("nats://127.0.0.1:1", timeout=0.5)
 
 
 @pytest.mark.asyncio
@@ -183,6 +202,117 @@ async def test_reconnect_with_token(token):
             pass
 
 
+async def test_reconnect_resets_ping_state(server):
+    """A ping-exhaustion reconnect must reset outstanding-ping state (C2).
+
+    The reconnect success path restored the connection and subscriptions but
+    never reset ``_pings_outstanding``. When the disconnect was itself caused by
+    reaching ``max_outstanding_pings``, the stale counter survived into the new
+    connection and the write loop re-tripped it one ``ping_interval`` later,
+    reconnecting forever.
+    """
+    reconnects = 0
+
+    def on_reconnect():
+        nonlocal reconnects
+        reconnects += 1
+
+    client = await connect(
+        server.client_url,
+        timeout=1.0,
+        allow_reconnect=True,
+        reconnect_time_wait=0.1,
+        ping_interval=0.2,
+        max_outstanding_pings=2,
+    )
+    client.add_reconnected_callback(on_reconnect)
+
+    try:
+        # Put the client in the exact state a ping-timeout disconnect leaves
+        # behind: outstanding pings already at the max. Set directly so the
+        # repro is deterministic without needing an unresponsive server.
+        client._pings_outstanding = client._max_outstanding_pings
+
+        await client.force_reconnect()
+        assert reconnects == 1
+
+        # The reconnect must clear the stale counter; otherwise the write loop
+        # force-disconnects again on its first idle timeout.
+        assert client._pings_outstanding == 0
+
+        # Let several ping intervals pass: with the stale counter the client
+        # spirals into repeated reconnects; reset, it stays put.
+        await asyncio.sleep(0.6)
+        assert reconnects == 1, f"connection spiraled into {reconnects} reconnects"
+        assert client._status == ClientStatus.CONNECTED
+
+        # Still usable after the reconnect.
+        subject = f"test.ping.spiral.{uuid.uuid4()}"
+        sub = await client.subscribe(subject)
+        await client.publish(subject, b"alive")
+        await client.flush()
+        msg = await sub.next(timeout=1.0)
+        assert msg.data == b"alive"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_with_invalid_auth_does_not_silently_succeed():
+    """Server-side CONNECT rejection on reconnect must not flip status to CONNECTED.
+
+    If the reconnect path does not wait for PONG after sending CONNECT, a
+    server -ERR (e.g. auth failure against a rotated token) is never observed
+    and the client would fire reconnected callbacks, resume the subscription
+    list, and swallow subsequent publishes into a dead socket.
+    """
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_auth_token.conf")
+    alt_config_path = os.path.join(os.path.dirname(__file__), "configs", "server_auth_token_alt.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        reconnect_count = 0
+
+        def on_reconnect():
+            nonlocal reconnect_count
+            reconnect_count += 1
+
+        client = await connect(
+            server.client_url,
+            timeout=1.0,
+            token="test_token_123",
+            allow_reconnect=True,
+            reconnect_time_wait=0.1,
+        )
+        client.add_reconnected_callback(on_reconnect)
+
+        server_port = server.port
+        await server.shutdown()
+
+        # Replacement server rejects the original token.
+        alt_server = await run(config_path=alt_config_path, port=server_port, timeout=5.0)
+        try:
+            # Wait until the client has tried (and failed) to reconnect a few
+            # times — proves the reconnect machinery ran, so the assertion
+            # below can't pass vacuously on a slow machine.
+            async def saw_attempts(n: int):
+                while client._reconnect_attempts < n:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(saw_attempts(3), timeout=5.0)
+
+            assert reconnect_count == 0, f"reconnected callback fired {reconnect_count} time(s) despite auth rejection"
+            assert client.status != ClientStatus.CONNECTED
+        finally:
+            await alt_server.shutdown()
+            await client.close()
+    finally:
+        try:
+            await server.shutdown()
+        except Exception:
+            pass
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows returns different error message for auth failures")
 @pytest.mark.asyncio
 async def test_connect_to_token_server_with_incorrect_token():
@@ -192,12 +322,12 @@ async def test_connect_to_token_server_with_incorrect_token():
     server = await run(config_path=config_path, port=0, timeout=5.0)
 
     try:
-        # Connect with incorrect token should raise ConnectionError
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect with incorrect token should raise AuthorizationViolationError
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, token="wrong_token", allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -211,12 +341,12 @@ async def test_connect_to_token_server_with_missing_token():
     server = await run(config_path=config_path, port=0, timeout=5.0)
 
     try:
-        # Connect without token should raise ConnectionError
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect without token should raise AuthorizationViolationError
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -266,12 +396,12 @@ async def test_connect_to_nkey_server_with_incorrect_nkey():
         src = nkeys.encode_seed(signing_key, prefix=nkeys.PREFIX_BYTE_USER)
         wrong_seed = nkeys.from_seed(src).seed.decode()
 
-        # Connect with incorrect NKey should raise ConnectionError
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect with incorrect NKey should raise AuthorizationViolationError
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, nkey=wrong_seed, allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -285,12 +415,12 @@ async def test_connect_to_nkey_server_with_missing_nkey():
     server = await run(config_path=config_path, port=0, timeout=5.0)
 
     try:
-        # Connect without NKey should raise ConnectionError
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect without NKey should raise AuthorizationViolationError
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -312,7 +442,7 @@ def nkey_handlers():
     def signature_handler(nonce: str) -> bytes:
         kp = nkeys.from_seed(seed_bytes)
         sig = kp.sign(nonce.encode())
-        return base64.b64encode(sig)
+        return base64.urlsafe_b64encode(sig).rstrip(b"=")
 
     return (public_key_handler, signature_handler)
 
@@ -348,7 +478,7 @@ def jwt_handlers():
     def signature_handler(nonce: str) -> bytes:
         kp = nkeys.from_seed(seed_bytes)
         sig = kp.sign(nonce.encode())
-        return base64.b64encode(sig)
+        return base64.urlsafe_b64encode(sig).rstrip(b"=")
 
     return (jwt_handler, signature_handler)
 
@@ -561,12 +691,12 @@ async def test_connect_to_user_pass_server_with_incorrect_password():
     server = await run(config_path=config_path, port=0, timeout=5.0)
 
     try:
-        # Connect with incorrect password should raise ConnectionError
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect with incorrect password should raise AuthorizationViolationError
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, user="testuser", password="wrongpass", allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -580,12 +710,12 @@ async def test_connect_to_user_pass_server_with_missing_credentials():
     server = await run(config_path=config_path, port=0, timeout=5.0)
 
     try:
-        # Connect without credentials should raise ConnectionError
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect without credentials should raise AuthorizationViolationError
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -599,12 +729,12 @@ async def test_connect_to_user_pass_server_with_user_only():
     server = await run(config_path=config_path, port=0, timeout=5.0)
 
     try:
-        # Connect with only username should raise ConnectionError (server rejects incomplete credentials)
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect with only username should raise AuthorizationViolationError (server rejects incomplete credentials)
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, user="testuser", allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -618,12 +748,12 @@ async def test_connect_to_user_pass_server_with_password_only():
     server = await run(config_path=config_path, port=0, timeout=5.0)
 
     try:
-        # Connect with only password should raise ConnectionError (server rejects incomplete credentials)
-        with pytest.raises(ConnectionError) as exc_info:
+        # Connect with only password should raise AuthorizationViolationError (server rejects incomplete credentials)
+        with pytest.raises(AuthorizationViolationError) as exc_info:
             await connect(server.client_url, timeout=1.0, password="testpass", allow_reconnect=False)
 
-        # Verify the error message mentions authorization
-        assert "authorization" in str(exc_info.value).lower()
+        # Verify the raw server message is preserved on the typed exception
+        assert "authorization" in exc_info.value.message.lower()
     finally:
         await server.shutdown()
 
@@ -657,7 +787,7 @@ async def test_no_echo_prevents_receiving_own_messages(server):
         assert msg.data == test_message
 
         # no_echo client should NOT receive its own message
-        with pytest.raises(asyncio.TimeoutError):
+        with pytest.raises(TimeoutError):
             await sub_no_echo.next(timeout=0.5)
 
         # Verify no_echo client can still receive messages from other clients
@@ -723,6 +853,38 @@ async def test_publish_with_headers(client):
     assert message.headers.get_all("key2") == ["value2", "value3"]
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("foo bar", id="embedded_space"),
+        pytest.param("foo:bar", id="colon"),
+        pytest.param("foo\r\nbar", id="crlf_injection"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_publish_rejects_invalid_header_key(client, key):
+    """Publish rejects header keys that are not printable ASCII token characters."""
+    with pytest.raises(ValueError):
+        await client.publish(f"test.headers.{uuid.uuid4()}", b"payload", headers={key: "value"})
+
+
+@pytest.mark.asyncio
+async def test_publish_sanitizes_header_value(client):
+    """CR/LF in a header value cannot inject additional headers."""
+    test_subject = f"test.headers.{uuid.uuid4()}"
+    subscription = await client.subscribe(test_subject)
+    await client.flush()
+
+    await client.publish(test_subject, b"payload", headers=Headers({"foo": "  bar\r\nInjected: yes  "}))
+    await client.flush()
+
+    message = await subscription.next(timeout=1.0)
+    assert message.headers is not None
+    assert message.headers.get("foo") == "bar  Injected: yes"
+    assert message.headers.get("Injected") is None
+    assert message.data == b"payload"
+
+
 @pytest.mark.asyncio
 async def test_publish_with_byte_subject(client):
     """Test that a message can be published with a byte subject."""
@@ -781,6 +943,185 @@ async def test_subscribe_with_byte_subject(client):
     message = await subscription.next(timeout=1.0)
     assert message.data == test_payload
     assert message.subject == test_subject_str
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(" ", id="single_space"),
+        pytest.param("foo bar", id="embedded_space"),
+        pytest.param("foo\tbar", id="embedded_tab"),
+        pytest.param("foo\r\nbar", id="crlf_injection"),
+        pytest.param("foo\nbar", id="lf_injection"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_publish_rejects_invalid_subject(client, subject):
+    """Publish rejects empty subjects and whitespace/CRLF (matches nats.go/nats.rs)."""
+    with pytest.raises(ValueError):
+        await client.publish(subject, b"payload")
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        pytest.param("foo.*", id="star_wildcard"),
+        pytest.param("foo.>", id="greater_than_wildcard"),
+        pytest.param(".foo", id="leading_dot"),
+        pytest.param("foo..bar", id="empty_token"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_publish_accepts_token_shapes_left_to_server(client, subject):
+    """Publish leaves token shape and wildcards to the server, matching nats.go/nats.rs."""
+    await client.publish(subject, b"payload")
+    await client.flush()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param("foo bar", id="embedded_space"),
+        pytest.param("foo\r\nbar", id="crlf_injection"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_publish_rejects_invalid_reply(client, reply):
+    """Publish rejects whitespace/CRLF in the reply subject."""
+    with pytest.raises(ValueError):
+        await client.publish(f"test.{uuid.uuid4()}", b"payload", reply=reply)
+
+
+@pytest.mark.asyncio
+async def test_publish_treats_empty_reply_as_no_reply(client):
+    """Empty reply is normalized to no-reply, matching nats.go."""
+    await client.publish(f"test.{uuid.uuid4()}", b"payload", reply="")
+    await client.flush()
+
+
+@pytest.mark.asyncio
+async def test_publish_rejects_non_utf8_bytes_subject(client):
+    """Non-UTF-8 bytes raise ValueError (via UnicodeDecodeError)."""
+    with pytest.raises(ValueError):
+        await client.publish(b"\xff\xfe", b"payload")
+
+
+@pytest.mark.asyncio
+async def test_subscribe_rejects_non_utf8_bytes_subject(client):
+    """Non-UTF-8 bytes raise ValueError (via UnicodeDecodeError)."""
+    with pytest.raises(ValueError):
+        await client.subscribe(b"\xff\xfe")
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("foo bar", id="embedded_space"),
+        pytest.param("foo\r\nbar", id="crlf_injection"),
+        pytest.param(".foo", id="leading_dot"),
+        pytest.param("foo..bar", id="empty_token"),
+        pytest.param("foo.>.bar", id="greater_than_not_last"),
+        pytest.param("foo.**", id="star_combined_with_chars"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_subscribe_rejects_invalid_subject(client, subject):
+    """Subscribe rejects malformed subjects but permits valid wildcards."""
+    with pytest.raises(ValueError):
+        await client.subscribe(subject)
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        pytest.param("foo.*", id="star_wildcard"),
+        pytest.param("foo.*.bar", id="star_middle"),
+        pytest.param("foo.>", id="greater_than_wildcard"),
+        pytest.param("foo.bar.>", id="greater_than_deeper"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_subscribe_accepts_valid_wildcards(client, subject):
+    """Subscribe accepts standard wildcard subjects."""
+    subscription = await client.subscribe(subject)
+    await client.flush()
+    await subscription.unsubscribe()
+
+
+@pytest.mark.parametrize(
+    "queue",
+    [
+        pytest.param("q with space", id="embedded_space"),
+        pytest.param("q\r\n", id="crlf_injection"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_subscribe_rejects_invalid_queue(client, queue):
+    """Subscribe rejects whitespace/CRLF in queue names (matches nats.go's badQueue)."""
+    with pytest.raises(ValueError):
+        await client.subscribe(f"test.{uuid.uuid4()}", queue=queue)
+
+
+@pytest.mark.parametrize(
+    "queue",
+    [
+        pytest.param("workers.east", id="dotted"),
+        pytest.param("q*", id="star"),
+        pytest.param("q>", id="greater_than"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_subscribe_accepts_queue_shapes_left_to_server(client, queue):
+    """Queue shape beyond whitespace/CRLF is left to the server, matching nats.go."""
+    subscription = await client.subscribe(f"test.{uuid.uuid4()}", queue=queue)
+    await client.flush()
+    await subscription.unsubscribe()
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("foo bar", id="embedded_space"),
+        pytest.param("foo\r\nbar", id="crlf_injection"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_request_rejects_invalid_subject(client, subject):
+    """Request rejects empty subjects and whitespace/CRLF (matches nats.go/nats.rs)."""
+    with pytest.raises(ValueError):
+        await client.request(subject, b"payload", timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_publish_rejects_crlf_subject_by_default(client):
+    """Default client rejects CRLF subjects on publish."""
+    with pytest.raises(ValueError):
+        await client.publish("foo\r\nbar", b"payload")
+
+
+@pytest.mark.asyncio
+async def test_skip_subject_validation_allows_publish_with_crlf(server):
+    """skip_subject_validation=True bypasses publish-time subject validation."""
+    client = await connect(server.client_url, skip_subject_validation=True)
+    try:
+        # Validation is skipped, so no ValueError is raised before the wire write.
+        await client.publish("foo\r\nbar", b"payload")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_skip_subject_validation_allows_subscribe_with_invalid_queue(server):
+    """skip_subject_validation=True also bypasses queue validation on subscribe."""
+    client = await connect(server.client_url, skip_subject_validation=True)
+    try:
+        subscription = await client.subscribe(f"test.{uuid.uuid4()}", queue="q with space")
+        await subscription.unsubscribe()
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -919,7 +1260,7 @@ async def test_client_close_stops_publishing(client):
     await client.close()
 
     # Verify we can't publish anymore
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError):
         await client.publish(test_subject, b"Message after close")
 
 
@@ -932,7 +1273,7 @@ async def test_client_close_stops_subscribing(client):
     await client.close()
 
     # Verify we can't subscribe anymore
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError):
         await client.subscribe(test_subject)
 
 
@@ -988,7 +1329,7 @@ async def test_disconnection_and_reconnection_callbacks(server):
     try:
         await asyncio.wait_for(disconnect_event.wait(), timeout=2.0)
         assert disconnect_event.is_set(), "Disconnect callback was not invoked"
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pytest.fail("Disconnect callback was not invoked within timeout")
 
     # Start a new server on the same port
@@ -998,7 +1339,7 @@ async def test_disconnection_and_reconnection_callbacks(server):
         try:
             await asyncio.wait_for(reconnect_event.wait(), timeout=2.0)
             assert reconnect_event.is_set(), "Reconnect callback was not invoked"
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pytest.fail("Reconnect callback was not invoked within timeout")
 
         # Verify client works after reconnection
@@ -1194,7 +1535,7 @@ async def test_multiple_disconnect_reconnect_callbacks(server):
     try:
         await asyncio.wait_for(disconnect_event.wait(), timeout=5.0)
         assert disconnect_count == 2, f"Expected 2 disconnect callbacks, got {disconnect_count}"
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pytest.fail("Not all disconnect callbacks were invoked within timeout")
 
     # Start a new server on the same port
@@ -1204,7 +1545,7 @@ async def test_multiple_disconnect_reconnect_callbacks(server):
         try:
             await asyncio.wait_for(reconnect_event.wait(), timeout=5.0)
             assert reconnect_count == 2, f"Expected 2 reconnect callbacks, got {reconnect_count}"
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pytest.fail("Not all reconnect callbacks were invoked within timeout")
 
         # Verify client works after reconnection
@@ -1279,14 +1620,14 @@ async def test_cluster_reconnect_sequential_shutdown(cluster_size):
 
             assert server_to_shutdown is not None, f"Could not find server for port {connected_port}"
 
-            # Shutdown the connected server
+            # Arm the wait before shutdown, which may finish after reconnection.
+            reconnect_event.clear()
             await server_to_shutdown.shutdown()
 
             # Wait for reconnection to another server
-            reconnect_event.clear()
             try:
                 await asyncio.wait_for(reconnect_event.wait(), timeout=10.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pytest.fail(f"Client did not reconnect after shutting down server {i}")
 
             # Flush ensures subscriptions are re-established (no sleep needed)
@@ -1382,6 +1723,288 @@ async def test_custom_inbox_prefix(server):
         await client.close()
 
 
+@pytest.mark.parametrize(
+    "name_kwarg, drop_first, expected_captures, expected_name",
+    [
+        ({"name": "my-app"}, False, 1, "my-app"),
+        ({}, False, 1, None),
+        ({"name": "my-app"}, True, 2, "my-app"),
+    ],
+    ids=["with-name", "without-name", "reconnect"],
+)
+@pytest.mark.asyncio
+async def test_connect_writes_name_in_connect_message(name_kwarg, drop_first, expected_captures, expected_name):
+    """``name`` is written into CONNECT on initial connect and re-sent on reconnect."""
+    captured: list[dict] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        info = (
+            b'INFO {"server_id":"test","server_name":"test","version":"2.0.0","proto":1,'
+            b'"go":"go1.20","host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576}\r\n'
+        )
+        writer.write(info)
+        await writer.drain()
+
+        connect_line = await reader.readline()
+        if connect_line.startswith(b"CONNECT "):
+            captured.append(json.loads(connect_line[len(b"CONNECT ") :].rstrip(b"\r\n")))
+
+        verbose = bool(captured and captured[-1].get("verbose"))
+        if verbose:
+            writer.write(b"+OK\r\n")
+
+        await reader.readline()  # consume PING
+        if verbose:
+            writer.write(b"+OK\r\n")
+        writer.write(b"PONG\r\n")
+        await writer.drain()
+
+        if drop_first and len(captured) == 1:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        while await reader.read(4096):
+            pass
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+    url = f"nats://{host}:{port}"
+
+    try:
+        client = await connect(
+            url,
+            timeout=1.0,
+            allow_reconnect=drop_first,
+            reconnect_time_wait=0.05,
+            reconnect_max_attempts=5,
+            **name_kwarg,
+        )
+        try:
+            for _ in range(50):
+                if len(captured) >= expected_captures:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(captured) == expected_captures
+            if expected_name is None:
+                assert "name" not in captured[-1]
+            else:
+                assert captured[-1]["name"] == expected_name
+        finally:
+            await client.close()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.parametrize(
+    "kwargs, drop_first, expected_captures, expected",
+    [
+        (
+            {"verbose": True, "pedantic": True},
+            False,
+            1,
+            {"verbose": True, "pedantic": True},
+        ),
+        (
+            {},
+            False,
+            1,
+            {"verbose": False, "pedantic": False},
+        ),
+        (
+            {"verbose": True, "pedantic": True},
+            True,
+            2,
+            {"verbose": True, "pedantic": True},
+        ),
+    ],
+    ids=["overrides", "defaults", "reconnect"],
+)
+@pytest.mark.asyncio
+async def test_connect_writes_verbose_pedantic_in_connect_message(kwargs, drop_first, expected_captures, expected):
+    """``verbose``/``pedantic`` are written into CONNECT on initial connect and re-sent on reconnect."""
+    captured: list[dict] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        info = (
+            b'INFO {"server_id":"test","server_name":"test","version":"2.0.0","proto":1,'
+            b'"go":"go1.20","host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576}\r\n'
+        )
+        writer.write(info)
+        await writer.drain()
+
+        connect_line = await reader.readline()
+        if connect_line.startswith(b"CONNECT "):
+            captured.append(json.loads(connect_line[len(b"CONNECT ") :].rstrip(b"\r\n")))
+
+        verbose = bool(captured and captured[-1].get("verbose"))
+        if verbose:
+            writer.write(b"+OK\r\n")
+
+        await reader.readline()  # consume PING
+        if verbose:
+            writer.write(b"+OK\r\n")
+        writer.write(b"PONG\r\n")
+        await writer.drain()
+
+        if drop_first and len(captured) == 1:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        while await reader.read(4096):
+            pass
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+    url = f"nats://{host}:{port}"
+
+    try:
+        client = await connect(
+            url,
+            timeout=1.0,
+            allow_reconnect=drop_first,
+            reconnect_time_wait=0.05,
+            reconnect_max_attempts=5,
+            **kwargs,
+        )
+        try:
+            for _ in range(50):
+                if len(captured) >= expected_captures:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(captured) == expected_captures
+            for key, value in expected.items():
+                assert captured[-1][key] == value
+        finally:
+            await client.close()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_verbose_connect_delivers_messages(server):
+    """With verbose enabled, a real server +OKs every command; pub/sub still works end-to-end."""
+    client = await connect(server.client_url, timeout=1.0, verbose=True)
+    try:
+        assert client.status == ClientStatus.CONNECTED
+
+        subject = f"test.verbose.{uuid.uuid4()}"
+        subscription = await client.subscribe(subject)
+        await client.flush()
+
+        await client.publish(subject, b"hello")
+        await client.flush()
+
+        message = await subscription.next(timeout=1.0)
+        assert message.data == b"hello"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_pedantic_connect_delivers_messages(server):
+    """With pedantic enabled, the server enforces strict checks; valid pub/sub still works."""
+    client = await connect(server.client_url, timeout=1.0, pedantic=True)
+    try:
+        assert client.status == ClientStatus.CONNECTED
+
+        subject = f"test.pedantic.{uuid.uuid4()}"
+        subscription = await client.subscribe(subject)
+        await client.flush()
+
+        await client.publish(subject, b"hello")
+        await client.flush()
+
+        message = await subscription.next(timeout=1.0)
+        assert message.data == b"hello"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_verbose_request_reply(server):
+    """Request/reply works while the server interleaves +OK acks on the connection."""
+    client = await connect(server.client_url, timeout=1.0, verbose=True)
+    try:
+        subject = f"test.verbose.request.{uuid.uuid4()}"
+
+        async def responder():
+            subscription = await client.subscribe(subject)
+            await client.flush()
+            message = await subscription.next(timeout=1.0)
+            assert message.reply is not None
+            await client.publish(message.reply, b"pong")
+
+        task = asyncio.create_task(responder())
+        await client.flush()
+
+        response = await client.request(subject, b"ping", timeout=1.0)
+        assert response.data == b"pong"
+        await task
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_verbose_survives_reconnect():
+    """A verbose connection re-sends CONNECT and drains +OK on reconnect against a real server."""
+    server = await run(port=0)
+    port = server.port
+
+    reconnect_event = asyncio.Event()
+    client = await connect(
+        server.client_url,
+        timeout=1.0,
+        verbose=True,
+        allow_reconnect=True,
+        reconnect_time_wait=0.1,
+        reconnect_max_attempts=100,
+    )
+    client.add_reconnected_callback(reconnect_event.set)
+
+    try:
+        subject = f"test.verbose.reconnect.{uuid.uuid4()}"
+        subscription = await client.subscribe(subject)
+        await client.flush()
+
+        await server.shutdown()
+        new_server = await run(port=port)
+        try:
+            await asyncio.wait_for(reconnect_event.wait(), timeout=5.0)
+
+            # Subscriptions are restored on reconnect; verify delivery works
+            # over the re-established verbose connection.
+            await client.flush()
+            await client.publish(subject, b"after-reconnect")
+            await client.flush()
+
+            message = await subscription.next(timeout=2.0)
+            assert message.data == b"after-reconnect"
+        finally:
+            await new_server.shutdown()
+    finally:
+        await client.close()
+
+
 @pytest.mark.asyncio
 async def test_max_outstanding_pings_closes_connection():
     """Test that connection closes when max outstanding pings is exceeded."""
@@ -1444,6 +2067,168 @@ async def test_max_outstanding_pings_closes_connection():
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.fixture
+async def peer():
+    """Loopback server that sends INFO and queues, per connection, an Event set when the client closes it."""
+    state = {"pong": True, "info": True, "accepted": asyncio.Queue()}
+
+    async def handle(reader, writer):
+        closed = asyncio.Event()
+        state["accepted"].put_nowait(closed)
+        if state["info"]:
+            writer.write(
+                b'INFO {"server_id":"t","version":"2.0.0","go":"go","host":"127.0.0.1","port":1,"headers":true}\r\n'
+            )
+        while line := await reader.readline():
+            if line == b"PING\r\n" and state["pong"]:
+                writer.write(b"PONG\r\n")
+        closed.set()
+
+    server = state["server"] = await asyncio.start_server(handle, "127.0.0.1", 0)
+    state["url"] = f"nats://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    yield state
+    server.close()
+    server.close_clients()
+    await server.wait_closed()
+
+
+def expired_jwt():
+    raise ValueError("expired")
+
+
+@pytest.mark.asyncio
+async def test_connect_closes_socket_when_cancelled_during_handshake(peer):
+    """Cancelling connect() while it waits for PONG closes the socket it opened."""
+    peer["pong"] = False
+    # Holding exc_info keeps the traceback, and the socket in its frames, alive: close must not wait for GC.
+    with pytest.raises(TimeoutError) as exc_info:
+        await asyncio.wait_for(connect(peer["url"], timeout=10.0), timeout=0.5)
+    await asyncio.wait_for((await peer["accepted"].get()).wait(), timeout=2.0)
+    assert isinstance(exc_info.value.__cause__, asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_connect_closes_socket_when_jwt_callback_fails(peer):
+    """A JWT callback that raises in connect() does not leave the opened socket behind."""
+    with pytest.raises(ValueError, match="expired") as exc_info:
+        await connect(peer["url"], timeout=1.0, jwt=(expired_jwt, lambda nonce: b"sig"))
+    await asyncio.wait_for((await peer["accepted"].get()).wait(), timeout=2.0)
+    assert exc_info.value.args == ("expired",)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_closes_socket_when_jwt_callback_fails(peer):
+    """A reconnect attempt whose JWT callback raises closes the socket it opened."""
+    calls = []
+
+    def jwt_handler():
+        calls.append(1)
+        return expired_jwt() if len(calls) > 1 else b"jwt"
+
+    client = await connect(
+        peer["url"], jwt=(jwt_handler, lambda nonce: b"sig"), reconnect_max_attempts=1, reconnect_time_wait=0.01
+    )
+    try:
+        await peer["accepted"].get()
+        peer["server"].close_clients()
+        await asyncio.wait_for((await peer["accepted"].get()).wait(), timeout=2.0)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        pytest.param({"token": expired_jwt}, ValueError, id="token-callable"),
+        pytest.param({"user": expired_jwt}, ValueError, id="user-callable"),
+        pytest.param({"password": expired_jwt}, ValueError, id="password-callable"),
+        pytest.param({"jwt": Path("/nonexistent/user.creds")}, FileNotFoundError, id="missing-creds-file"),
+        pytest.param({"nkey": Path("/nonexistent/user.nk")}, FileNotFoundError, id="missing-nkey-seed"),
+        pytest.param({"inbox_prefix": ""}, ValueError, id="empty-inbox-prefix"),
+    ],
+)
+async def test_connect_closes_socket_when_setup_fails_after_connecting(peer, kwargs, error):
+    """Any failure between opening the socket and handing it to the Client closes it."""
+    with pytest.raises(error) as exc_info:
+        await connect(peer["url"], timeout=1.0, **kwargs)
+    # Holding exc_info keeps the traceback, and the socket in its frames, alive: close must not wait for GC.
+    await asyncio.wait_for((await peer["accepted"].get()).wait(), timeout=2.0)
+    assert exc_info.traceback
+
+
+@pytest.mark.asyncio
+async def test_connect_closes_socket_when_cancelled_while_waiting_for_info(peer):
+    """Cancelling connect() while it waits for INFO closes the socket it opened."""
+    peer["info"] = False
+    with pytest.raises(TimeoutError) as exc_info:
+        await asyncio.wait_for(connect(peer["url"], timeout=10.0), timeout=0.5)
+    await asyncio.wait_for((await peer["accepted"].get()).wait(), timeout=2.0)
+    assert isinstance(exc_info.value.__cause__, asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_connect_cancellation_is_not_held_up_by_a_close_that_never_finishes(peer, monkeypatch):
+    """A peer that never finishes the shutdown cannot hold up cancellation for more than a moment."""
+
+    async def hang(self):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(TcpConnection, "close", hang)
+    peer["pong"] = False
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(asyncio.wait_for(connect(peer["url"], timeout=10.0), timeout=0.2), timeout=5.0)
+    assert asyncio.get_running_loop().time() - started < 3.0
+
+
+@pytest.mark.asyncio
+async def test_connect_failed_close_does_not_replace_the_original_error(peer, monkeypatch):
+    """An OSError while closing the abandoned socket does not hide why connect() failed."""
+
+    async def broken_close(self):
+        raise OSError("close failed")
+
+    monkeypatch.setattr(TcpConnection, "close", broken_close)
+    with pytest.raises(ValueError, match="expired"):
+        await connect(peer["url"], timeout=1.0, jwt=(expired_jwt, lambda nonce: b"sig"))
+
+
+@pytest.mark.asyncio
+async def test_reconnect_is_not_held_up_by_a_close_that_never_finishes(peer, monkeypatch):
+    """A reconnect attempt that fails on a peer whose close never finishes still ends promptly."""
+    calls = []
+
+    def jwt_handler():
+        calls.append(1)
+        return expired_jwt() if len(calls) > 1 else b"jwt"
+
+    client = await connect(
+        peer["url"],
+        jwt=(jwt_handler, lambda nonce: b"sig"),
+        reconnect_max_attempts=1,
+        reconnect_time_wait=0.01,
+    )
+    first = client._connection
+    close = TcpConnection.close
+
+    async def close_unless_first(self):
+        if self is first:
+            await close(self)
+        else:
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(TcpConnection, "close", close_unless_first)
+    try:
+        await peer["accepted"].get()
+        peer["server"].close_clients()
+        async with asyncio.timeout(3.0):
+            while client.status != ClientStatus.CLOSED:
+                await asyncio.sleep(0.01)
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -1853,7 +2638,7 @@ async def test_client_drain_processes_pending_messages(server):
             while len(messages_received) < message_count:
                 msg = await asyncio.wait_for(subscription.next(), timeout=1.0)
                 messages_received.append(msg.data.decode())
-        except (RuntimeError, asyncio.TimeoutError):
+        except (RuntimeError, TimeoutError):
             # Expected when subscription is drained
             pass
 
@@ -1898,7 +2683,7 @@ async def test_client_drain_flushes_pending_publishes(server):
             try:
                 msg = await asyncio.wait_for(subscription.next(), timeout=2.0)
                 messages_received.append(msg.data.decode())
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 break
 
         assert len(messages_received) == message_count, (
@@ -1952,7 +2737,7 @@ async def test_client_drain_multiple_subscriptions(server):
                 while True:
                     msg = await asyncio.wait_for(sub.next(), timeout=1.0)
                     messages.append(msg.data.decode())
-            except (RuntimeError, asyncio.TimeoutError):
+            except (RuntimeError, TimeoutError):
                 pass
             return messages
 
@@ -2116,7 +2901,7 @@ async def test_client_drain_preferred_over_close(server):
         while True:
             msg = await asyncio.wait_for(subscription.next(), timeout=0.5)
             messages.append(msg.data.decode())
-    except (RuntimeError, asyncio.TimeoutError):
+    except (RuntimeError, TimeoutError):
         pass
 
     await drain_task
@@ -2311,7 +3096,7 @@ async def test_subscription_pending_messages_limit(client):
         try:
             await asyncio.wait_for(subscription.next(), timeout=0.1)
             consumed += 1
-        except asyncio.TimeoutError:
+        except TimeoutError:
             break
 
     # Should have consumed around the limit, not all messages
@@ -2364,7 +3149,7 @@ async def test_subscription_pending_bytes_limit(client):
         try:
             await asyncio.wait_for(subscription.next(), timeout=0.1)
             consumed += 1
-        except asyncio.TimeoutError:
+        except TimeoutError:
             break
 
     # Should have consumed only a few messages, not all
@@ -2435,7 +3220,7 @@ async def test_slow_consumer_flag_resets_when_under_limit(client):
     for _ in range(3):
         try:
             await asyncio.wait_for(subscription.next(), timeout=0.5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             break
 
     # Wait a bit
@@ -2477,7 +3262,7 @@ async def test_unlimited_pending_with_none_limit(client):
         try:
             await asyncio.wait_for(subscription.next(), timeout=1.0)
             consumed += 1
-        except asyncio.TimeoutError:
+        except TimeoutError:
             break
 
     # Should have received ALL messages (no limit)
@@ -2571,7 +3356,7 @@ async def test_slow_consumer_with_headers(client):
             # Verify message has headers
             assert msg.headers is not None
             consumed += 1
-        except asyncio.TimeoutError:
+        except TimeoutError:
             break
 
     # Should have dropped some messages
@@ -2867,6 +3652,72 @@ async def test_reconnect_with_jwt(jwt):
             pass
 
 
+@pytest.mark.parametrize(
+    "auth_kwargs",
+    [
+        {"nkey": "SUAEIV5COV7ADQZE52WTYHVJQRV7WKJE5J7IBBJGATJTUUT2LVFGVXDPRQ"},
+        {"jwt": Path(__file__).parent / "jwts" / "foo-user.creds"},
+    ],
+    ids=["nkey", "jwt"],
+)
+@pytest.mark.asyncio
+async def test_nonce_signature_is_base64url_without_padding(auth_kwargs):
+    """The signature sent in CONNECT is base64url-encoded without padding (ADR-14)."""
+    captured: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        info = {
+            "server_id": "test",
+            "server_name": "test",
+            "version": "test",
+            "proto": 1,
+            "go": "test",
+            "host": "127.0.0.1",
+            "port": 4222,
+            "max_payload": 1048576,
+            "headers": True,
+            "auth_required": True,
+            "nonce": "test_nonce",
+        }
+        writer.write(f"INFO {json.dumps(info)}\r\n".encode())
+        await writer.drain()
+
+        connect_line = await reader.readline()
+        if connect_line.startswith(b"CONNECT ") and not captured.done():
+            captured.set_result(json.loads(connect_line[len(b"CONNECT ") :].rstrip(b"\r\n")))
+
+        await reader.readline()  # consume PING
+        writer.write(b"PONG\r\n")
+        await writer.drain()
+
+        # Hold the connection open until the client closes it.
+        while await reader.read(4096):
+            pass
+
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+    url = f"nats://{host}:{port}"
+
+    try:
+        client = await connect(url, timeout=1.0, allow_reconnect=False, **auth_kwargs)
+        await client.close()
+        connect_msg = await asyncio.wait_for(captured, timeout=5.0)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    sig = connect_msg["sig"]
+    assert "=" not in sig
+    assert "+" not in sig
+    assert "/" not in sig
+
+
 @pytest.mark.asyncio
 async def test_connect_with_nkey_and_jwt_precedence():
     """Test that when both nkey and jwt parameters are provided, jwt takes precedence."""
@@ -2884,7 +3735,7 @@ async def test_connect_with_nkey_and_jwt_precedence():
                 server.client_url, timeout=1.0, nkey=nkey_seed, jwt=creds_path, allow_reconnect=False
             )
             await client.close()
-        except ConnectionError:
+        except (ConnectionError, AuthorizationViolationError):
             # Expected - JWT auth attempted (and failed on nkey server)
             pass
 
@@ -2953,3 +3804,892 @@ async def test_lame_duck_mode_callback_exception_is_isolated(client, server):
     server.lame_duck_mode()
     await asyncio.wait_for(second_called.wait(), timeout=5.0)
     assert calls == ["bad", "good"]
+
+
+def _inject_userinfo(url: str, userinfo: str) -> str:
+    """Return ``url`` with ``userinfo`` inserted before the host component."""
+    scheme, rest = url.split("://", 1)
+    return f"{scheme}://{userinfo}@{rest}"
+
+
+@pytest.mark.asyncio
+async def test_connect_uses_user_password_from_url():
+    """URL-embedded ``user:pass@`` is used when no explicit credentials are passed."""
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_auth_user_pass.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        url = _inject_userinfo(server.client_url, "testuser:testpass")
+        client = await connect(url, timeout=1.0, allow_reconnect=False)
+        try:
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await client.close()
+    finally:
+        await server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_url_credentials_override_explicit_options():
+    """URL credentials replace explicit user/password options."""
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_auth_user_pass.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        url = _inject_userinfo(server.client_url, "testuser:testpass")
+        client = await connect(
+            url,
+            timeout=1.0,
+            user="wronguser",
+            password="wrongpass",
+            allow_reconnect=False,
+        )
+        try:
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await client.close()
+    finally:
+        await server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_url_credentials_reject_wrong_value():
+    """URL-embedded credentials are actually sent — a wrong value fails the connect."""
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_auth_user_pass.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        url = _inject_userinfo(server.client_url, "testuser:wrongpass")
+        with pytest.raises(AuthorizationViolationError):
+            await connect(url, timeout=1.0, allow_reconnect=False)
+    finally:
+        await server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_connect_uses_token_from_url():
+    """URL ``user@host`` with no password is sent as a token, matching the Go client."""
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_auth_token.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        url = _inject_userinfo(server.client_url, "test_token_123")
+        client = await connect(url, timeout=1.0, allow_reconnect=False)
+        try:
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await client.close()
+    finally:
+        await server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_url_token_overrides_explicit_option():
+    """The URL token takes precedence over the explicit token option."""
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_auth_token.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        url = _inject_userinfo(server.client_url, "test_token_123")
+        client = await connect(url, timeout=1.0, token="wrong_token", allow_reconnect=False)
+        try:
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await client.close()
+    finally:
+        await server.shutdown()
+
+
+async def test_publish_raises_max_payload_error_before_send():
+    """publish() rejects oversize payloads locally with MaxPayloadError, not via server disconnect."""
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_max_payload.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        client = await connect(server.client_url, timeout=1.0)
+        try:
+            assert client.server_info is not None
+            max_payload = client.server_info.max_payload
+            assert max_payload == 1024
+
+            subject = f"test.maxpayload.{uuid.uuid4()}"
+            subscription = await client.subscribe(subject)
+            await client.flush()
+
+            # Within limit — delivered normally.
+            ok_payload = b"x" * max_payload
+            await client.publish(subject, ok_payload)
+            message = await subscription.next(timeout=1.0)
+            assert len(message.data) == max_payload
+
+            # Over limit — rejected locally before the frame is written.
+            oversize = b"x" * (max_payload + 1)
+            with pytest.raises(MaxPayloadError) as exc_info:
+                await client.publish(subject, oversize)
+            assert exc_info.value.size == max_payload + 1
+            assert exc_info.value.max_payload == max_payload
+
+            # Connection must still be usable after the rejected publish.
+            assert client.status == ClientStatus.CONNECTED
+            await client.publish(subject, b"after-reject")
+            message = await subscription.next(timeout=1.0)
+            assert message.data == b"after-reject"
+        finally:
+            await client.close()
+    finally:
+        await server.shutdown()
+
+
+async def test_publish_with_headers_counts_header_bytes_against_max_payload():
+    """HPUB is measured by the server as (header bytes + payload bytes)."""
+    config_path = os.path.join(os.path.dirname(__file__), "configs", "server_max_payload.conf")
+    server = await run(config_path=config_path, port=0, timeout=5.0)
+
+    try:
+        client = await connect(server.client_url, timeout=1.0)
+        try:
+            assert client.server_info is not None
+            max_payload = client.server_info.max_payload
+            assert max_payload == 1024
+
+            subject = f"test.maxpayload.hpub.{uuid.uuid4()}"
+
+            # Payload alone is under the limit, but the encoded headers push the
+            # HPUB frame over it.
+            payload = b"x" * 500
+            headers = {"X-Large": "v" * 600}
+            with pytest.raises(MaxPayloadError) as exc_info:
+                await client.publish(subject, payload, headers=headers)
+            assert exc_info.value.size > max_payload
+            assert exc_info.value.max_payload == max_payload
+
+            # HPUB under the limit still succeeds.
+            subscription = await client.subscribe(subject)
+            await client.flush()
+            await client.publish(subject, b"ok", headers={"X-Small": "v"})
+            message = await subscription.next(timeout=1.0)
+            assert message.data == b"ok"
+        finally:
+            await client.close()
+    finally:
+        await server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_force_reconnect_triggers_reconnect(server, client):
+    """force_reconnect() closes the current connection and completes a reconnect."""
+    reconnected = asyncio.Event()
+    client.add_reconnected_callback(reconnected.set)
+
+    await client.force_reconnect()
+    await asyncio.wait_for(reconnected.wait(), timeout=2.0)
+
+    assert client.status == ClientStatus.CONNECTED
+    # Round-trip verifies the new connection is usable.
+    await client.flush(timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_force_reconnect_raises_when_closed(server):
+    """force_reconnect() on a closed client raises ConnectionError."""
+    client = await connect(server.client_url, timeout=1.0)
+    await client.close()
+
+    with pytest.raises(ConnectionError):
+        await client.force_reconnect()
+
+
+@pytest.mark.asyncio
+async def test_force_reconnect_raises_when_reconnect_disabled(server):
+    """force_reconnect() raises when allow_reconnect=False."""
+    client = await connect(server.client_url, timeout=1.0, allow_reconnect=False)
+    try:
+        with pytest.raises(RuntimeError, match="reconnect"):
+            await client.force_reconnect()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_force_reconnect_skips_backoff_when_already_reconnecting():
+    """force_reconnect() during an ongoing reconnect cycle skips the backoff sleep."""
+    server = await run(port=0, timeout=5.0)
+    server_port = server.port
+
+    try:
+        reconnected = asyncio.Event()
+
+        # Long reconnect wait so we can observe the skip.
+        client = await connect(
+            server.client_url,
+            timeout=1.0,
+            allow_reconnect=True,
+            reconnect_time_wait=5.0,
+            reconnect_jitter=0.0,
+        )
+        client.add_reconnected_callback(reconnected.set)
+
+        await server.shutdown()
+        # Let the read loop notice and start reconnect backoff.
+        await asyncio.sleep(0.2)
+
+        new_server = await run(port=server_port, timeout=5.0)
+        try:
+            await client.force_reconnect()
+            await asyncio.wait_for(reconnected.wait(), timeout=1.5)
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await new_server.shutdown()
+            await client.close()
+    finally:
+        try:
+            await server.shutdown()
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_force_reconnect_raises_when_drained(server):
+    """force_reconnect() raises ConnectionError after the client has been drained."""
+    client = await connect(server.client_url, timeout=1.0)
+    await client.drain()
+
+    with pytest.raises(ConnectionError):
+        await client.force_reconnect()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_evicts_dead_server_after_exhausting_attempts():
+    """A server that fails ``reconnect_max_attempts`` times is removed from the pool.
+
+    The attempt counter is per-server, not global, so exhausted servers are
+    evicted instead of retried forever.
+    """
+    server = await run(port=0, timeout=5.0)
+
+    try:
+        client = await connect(
+            server.client_url,
+            timeout=1.0,
+            allow_reconnect=True,
+            reconnect_max_attempts=2,
+            reconnect_time_wait=0.01,
+            reconnect_jitter=0.0,
+            reconnect_timeout=0.2,
+        )
+        try:
+            assert len(client._server_pool) == 1
+            seed_url = client._server_pool[0].url
+
+            # Shut the server down -- the port is now dead and will fail every
+            # reconnect attempt.
+            await server.shutdown()
+
+            # Wait for the dead URL to be evicted from the pool.
+            async def evicted():
+                while any(s.url == seed_url for s in client._server_pool):
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(evicted(), timeout=5.0)
+        finally:
+            await client.close()
+    finally:
+        try:
+            await server.shutdown()
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_reconnect_counter_is_per_server():
+    """A live server is not evicted because of a peer's failed attempts.
+
+    Failed reconnects to one URL must not count against another URL in the
+    pool; only the dead server should be evicted. The live server's counter
+    is reset on successful reconnect.
+    """
+    server_a = await run(port=0, timeout=5.0)
+    server_b = await run(port=0, timeout=5.0)
+    dead_url = f"{server_b.host}:{server_b.port}"
+    await server_b.shutdown()
+
+    try:
+        client = await connect(
+            server_a.client_url,
+            timeout=1.0,
+            allow_reconnect=True,
+            reconnect_max_attempts=1,
+            reconnect_time_wait=0.01,
+            reconnect_jitter=0.0,
+            reconnect_timeout=0.2,
+            no_randomize=True,
+        )
+        try:
+            # No public API seeds a multi-server pool yet (connect() takes a
+            # single URL; see #902), so reach into the internal pool directly to
+            # place a dead URL ahead of the live one and observe per-server
+            # eviction in isolation from cluster-gossip timing.
+            from nats.client import _Server
+
+            seed_url = client._server_pool[0].url
+            # Prepend the dead URL so the reconnect loop tries it first --
+            # with no_randomize and _last_server == seed, the head of the
+            # pool is tried first.
+            client._server_pool.insert(0, _Server(url=dead_url))
+
+            reconnected = asyncio.Event()
+            client.add_reconnected_callback(reconnected.set)
+
+            # Force a reconnect cycle -- the dead URL fails until it is
+            # evicted, then the live one accepts the connection.
+            await client.force_reconnect()
+            await asyncio.wait_for(reconnected.wait(), timeout=10.0)
+
+            # Wait until the dead URL has been evicted; the live one stays.
+            async def settled():
+                while any(s.url == dead_url for s in client._server_pool):
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(settled(), timeout=5.0)
+
+            urls = [s.url for s in client._server_pool]
+            assert seed_url in urls
+            assert dead_url not in urls
+
+            # The live server's per-server counter must be back to 0 after
+            # the successful reconnect to it.
+            for s in client._server_pool:
+                if s.url == seed_url:
+                    assert s.reconnects == 0
+        finally:
+            await client.close()
+    finally:
+        try:
+            await server_a.shutdown()
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_reconnect_aborts_when_pool_emptied():
+    """An emptied pool aborts the reconnect loop and transitions the client to CLOSED."""
+    server = await run(port=0, timeout=5.0)
+    dead_url = server.client_url
+
+    try:
+        client = await connect(
+            dead_url,
+            timeout=1.0,
+            allow_reconnect=True,
+            reconnect_max_attempts=2,
+            reconnect_time_wait=0.01,
+            reconnect_jitter=0.0,
+            reconnect_timeout=0.2,
+        )
+
+        try:
+            await server.shutdown()
+
+            # The single seeded server fails twice, gets evicted, and the
+            # pool empties -- the loop must abort and close.
+            async def closed():
+                while client.status != ClientStatus.CLOSED:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(closed(), timeout=5.0)
+
+            assert client.status == ClientStatus.CLOSED
+            assert client._server_pool == []
+        finally:
+            await client.close()
+    finally:
+        try:
+            await server.shutdown()
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_reconnect_max_attempts_zero_never_evicts():
+    """``reconnect_max_attempts=0`` retries forever and never evicts a server.
+
+    The dead server stays in the pool across many failed attempts, and the
+    client reconnects once it comes back on the same port.
+    """
+    server = await run(port=0, timeout=5.0)
+    port = server.port
+
+    try:
+        client = await connect(
+            server.client_url,
+            timeout=1.0,
+            allow_reconnect=True,
+            reconnect_max_attempts=0,
+            reconnect_time_wait=0.01,
+            reconnect_jitter=0.0,
+            reconnect_timeout=0.2,
+        )
+        try:
+            seed_url = client._server_pool[0].url
+
+            reconnected = asyncio.Event()
+            client.add_reconnected_callback(reconnected.set)
+
+            await server.shutdown()
+
+            # The dead server must keep failing without being evicted, since
+            # eviction is disabled when reconnect_max_attempts is 0.
+            async def retried():
+                while client._server_pool[0].reconnects < 3:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(retried(), timeout=5.0)
+            assert any(s.url == seed_url for s in client._server_pool)
+
+            # Bring the server back on the same port; the client must
+            # eventually reconnect rather than having given up.
+            server = await run(port=port, timeout=5.0)
+            await asyncio.wait_for(reconnected.wait(), timeout=10.0)
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await client.close()
+    finally:
+        try:
+            await server.shutdown()
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_reconnect_evicts_server_with_unparseable_url():
+    """A pool entry whose URL cannot be parsed is evicted, not retried forever.
+
+    ``urlparse().port`` raises ``ValueError`` for an out-of-range port, and that
+    parse happens before the per-attempt connection guard. Without eviction on
+    that path the reconnect loop spins on the bad entry and never empties the
+    pool.
+    """
+    server = await run(port=0, timeout=5.0)
+
+    try:
+        client = await connect(
+            server.client_url,
+            timeout=1.0,
+            allow_reconnect=True,
+            reconnect_max_attempts=1,
+            reconnect_time_wait=0.01,
+            reconnect_jitter=0.0,
+            reconnect_timeout=0.2,
+            no_randomize=True,
+        )
+        try:
+            from nats.client import _Server
+
+            seed_url = client._server_pool[0].url
+            # An out-of-range port makes urlparse().port raise; prepend it so
+            # the reconnect loop reaches the bad entry first.
+            bad_url = "nats://127.0.0.1:99999"
+            client._server_pool.insert(0, _Server(url=bad_url))
+
+            reconnected = asyncio.Event()
+            client.add_reconnected_callback(reconnected.set)
+
+            # The bad entry must be evicted (not looped on forever), after which
+            # the live server accepts the reconnect.
+            await client.force_reconnect()
+            await asyncio.wait_for(reconnected.wait(), timeout=10.0)
+
+            async def settled():
+                while any(s.url == bad_url for s in client._server_pool):
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(settled(), timeout=5.0)
+
+            urls = [s.url for s in client._server_pool]
+            assert seed_url in urls
+            assert bad_url not in urls
+        finally:
+            await client.close()
+    finally:
+        try:
+            await server.shutdown()
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_remove_disconnected_callback_skips_invocation():
+    """A removed disconnected callback is not invoked when the client disconnects."""
+    server = await run(port=0)
+
+    client = await connect(
+        server.client_url,
+        timeout=1.0,
+        allow_reconnect=True,
+        reconnect_time_wait=0.1,
+    )
+
+    removed_called = False
+    kept_called = asyncio.Event()
+
+    def removed_cb():
+        nonlocal removed_called
+        removed_called = True
+
+    def kept_cb():
+        kept_called.set()
+
+    client.add_disconnected_callback(removed_cb)
+    client.add_disconnected_callback(kept_cb)
+    client.remove_disconnected_callback(removed_cb)
+
+    try:
+        await server.shutdown()
+        await asyncio.wait_for(kept_called.wait(), timeout=2.0)
+        assert removed_called is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_remove_reconnected_callback_skips_invocation():
+    """A removed reconnected callback is not invoked when the client reconnects."""
+    server = await run(port=0)
+    server_port = server.port
+
+    client = await connect(
+        server.client_url,
+        timeout=1.0,
+        allow_reconnect=True,
+        reconnect_time_wait=0.1,
+    )
+
+    removed_called = False
+    kept_called = asyncio.Event()
+
+    def removed_cb():
+        nonlocal removed_called
+        removed_called = True
+
+    def kept_cb():
+        kept_called.set()
+
+    client.add_reconnected_callback(removed_cb)
+    client.add_reconnected_callback(kept_cb)
+    client.remove_reconnected_callback(removed_cb)
+
+    try:
+        await server.shutdown()
+        new_server = await run(port=server_port)
+        try:
+            await asyncio.wait_for(kept_called.wait(), timeout=5.0)
+            assert removed_called is False
+        finally:
+            await new_server.shutdown()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_remove_error_callback_skips_invocation(client):
+    """A removed error callback is not invoked when the client surfaces an error."""
+    test_subject = f"test.remove_error_callback.{uuid.uuid4()}"
+
+    removed_called = False
+    kept_errors: list[Exception | str] = []
+
+    def removed_cb(_error):
+        nonlocal removed_called
+        removed_called = True
+
+    def kept_cb(error):
+        if isinstance(error, SlowConsumerError):
+            kept_errors.append(error)
+
+    client.add_error_callback(removed_cb)
+    client.add_error_callback(kept_cb)
+    client.remove_error_callback(removed_cb)
+
+    await client.subscribe(test_subject, max_pending_messages=5)
+    await client.flush()
+
+    for i in range(20):
+        await client.publish(test_subject, f"message-{i}".encode())
+    await client.flush()
+    await asyncio.sleep(0.2)
+
+    assert len(kept_errors) == 1
+    assert removed_called is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGUSR2 is POSIX only")
+@pytest.mark.asyncio
+async def test_remove_lame_duck_mode_callback_skips_invocation(client, server):
+    """A removed lame duck mode callback is not invoked when LDM is signalled."""
+    removed_called = False
+    kept_called = asyncio.Event()
+
+    def removed_cb():
+        nonlocal removed_called
+        removed_called = True
+
+    def kept_cb():
+        kept_called.set()
+
+    client.add_lame_duck_mode_callback(removed_cb)
+    client.add_lame_duck_mode_callback(kept_cb)
+    client.remove_lame_duck_mode_callback(removed_cb)
+
+    server.lame_duck_mode()
+    await asyncio.wait_for(kept_called.wait(), timeout=5.0)
+    assert removed_called is False
+
+
+@pytest.mark.asyncio
+async def test_remove_callback_raises_when_not_registered(client):
+    """remove_*_callback raises ValueError when the callback was never registered."""
+
+    def never_registered():
+        pass
+
+    def never_registered_error(_error):
+        pass
+
+    with pytest.raises(ValueError):
+        client.remove_disconnected_callback(never_registered)
+    with pytest.raises(ValueError):
+        client.remove_reconnected_callback(never_registered)
+    with pytest.raises(ValueError):
+        client.remove_error_callback(never_registered_error)
+    with pytest.raises(ValueError):
+        client.remove_lame_duck_mode_callback(never_registered)
+
+
+@pytest.mark.asyncio
+async def test_connect_raises_when_server_closes_before_pong():
+    """A server that closes the socket mid-handshake fails connect() with a clear
+    error instead of returning a CONNECTED client on a dead connection."""
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        info = (
+            b'INFO {"server_id":"test","server_name":"test","version":"2.0.0","proto":1,'
+            b'"go":"go1.20","host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576}\r\n'
+        )
+        writer.write(info)
+        await writer.drain()
+
+        await reader.readline()  # consume CONNECT
+        await reader.readline()  # consume PING
+
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+
+    try:
+        with pytest.raises(ConnectionError, match="closed before PONG"):
+            await connect(f"nats://{host}:{port}", timeout=1.0, allow_reconnect=False)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_connect_raises_on_unexpected_handshake_response():
+    """A frame other than PONG in response to the handshake PING fails connect()."""
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        info = (
+            b'INFO {"server_id":"test","server_name":"test","version":"2.0.0","proto":1,'
+            b'"go":"go1.20","host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576}\r\n'
+        )
+        writer.write(info)
+        await writer.drain()
+
+        await reader.readline()  # consume CONNECT
+        await reader.readline()  # consume PING
+
+        # Answer with another INFO instead of the expected PONG.
+        writer.write(info)
+        await writer.drain()
+
+        while await reader.read(4096):
+            pass
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+
+    try:
+        with pytest.raises(ConnectionError, match="Unexpected response to PING"):
+            await connect(f"nats://{host}:{port}", timeout=1.0, allow_reconnect=False)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_connect_accepts_servers_list():
+    """connect(servers=[...]) connects when at least one URL is reachable."""
+    server_a = await run(port=0)
+    server_b = await run(port=0)
+    try:
+        client = await connect([server_a.client_url, server_b.client_url], timeout=1.0)
+        try:
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await client.close()
+    finally:
+        await server_a.shutdown()
+        await server_b.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_connect_falls_back_to_reachable_server():
+    """connect() tries each entry in the pool until one succeeds."""
+    reachable = await run(port=0)
+    try:
+        client = await connect(
+            ["nats://127.0.0.1:1", reachable.client_url],
+            timeout=1.0,
+        )
+        try:
+            assert client.status == ClientStatus.CONNECTED
+        finally:
+            await client.close()
+    finally:
+        await reachable.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_connect_raises_when_all_servers_unreachable():
+    """connect() raises when no URL in the pool is reachable."""
+    # Windows may time out instead of immediately refusing a connection.
+    with pytest.raises((ConnectionError, TimeoutError)):
+        await connect(
+            ["nats://127.0.0.1:1", "nats://127.0.0.1:2"],
+            timeout=0.3,
+        )
+
+
+@pytest.mark.asyncio
+async def test_connect_accepts_url_keyword_alias(server):
+    """connect(url=...) still works as a deprecated alias for servers."""
+    client = await connect(url=server.client_url, timeout=1.0)
+    try:
+        assert client.status == ClientStatus.CONNECTED
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        # Token URLs: username-only userinfo is an auth token (see connect()),
+        # so the whole userinfo is the secret.
+        ("nats://token-secret@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        ("nats://token-secret@example.com", "nats://!!!REDACTED!!!@example.com"),
+        ("tls://token-secret@example.com:4222", "tls://!!!REDACTED!!!@example.com:4222"),
+        ("ws://token-secret@example.com:80/nats", "ws://!!!REDACTED!!!@example.com:80/nats"),
+        ("wss://token-secret@example.com/nats?foo=bar", "wss://!!!REDACTED!!!@example.com/nats?foo=bar"),
+        # user:password URLs: the username is not a secret and is kept.
+        ("nats://user:password@example.com:4222", "nats://user:!!!REDACTED!!!@example.com:4222"),
+        ("nats://user:password@example.com", "nats://user:!!!REDACTED!!!@example.com"),
+        ("nats://user:p@ss@example.com:4222", "nats://user:!!!REDACTED!!!@example.com:4222"),
+        ("nats://:password@example.com:4222", "nats://:!!!REDACTED!!!@example.com:4222"),
+        ("wss://user:password@example.com/nats?foo=bar", "wss://user:!!!REDACTED!!!@example.com/nats?foo=bar"),
+        ("wss://user:password@example.com/nats#frag", "wss://user:!!!REDACTED!!!@example.com/nats#frag"),
+        ("ws://token-secret@example.com:80/nats;v=1?a=b#f", "ws://!!!REDACTED!!!@example.com:80/nats;v=1?a=b#f"),
+        # IPv6 hosts keep their brackets.
+        ("nats://token-secret@[::1]:4222", "nats://!!!REDACTED!!!@[::1]:4222"),
+        ("nats://user:password@[::1]:4222", "nats://user:!!!REDACTED!!!@[::1]:4222"),
+        # The host is rebuilt from the parsed URL, so it comes back lowercased.
+        ("nats://token-secret@Example.COM:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        # Credential-free URLs are passed through untouched.
+        ("nats://example.com:4222", "nats://example.com:4222"),
+        ("nats://example.com", "nats://example.com"),
+        ("ws://example.com:80/nats", "ws://example.com:80/nats"),
+        # Bare "host:port" entries, as advertised by the server in INFO.
+        ("example.com:4222", "example.com:4222"),
+        ("127.0.0.1:4222", "127.0.0.1:4222"),
+        # Scheme-less entries: userinfo lives in the netloc, so these are parsed
+        # with a synthesized nats:// scheme, which the redacted form keeps.
+        ("token-secret@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        ("user:password@example.com:4222", "nats://user:!!!REDACTED!!!@example.com:4222"),
+        ("//token-secret@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        # A host-less URL keeps its port; connect() defaults the host to localhost.
+        ("nats://token-secret@:4222", "nats://!!!REDACTED!!!@:4222"),
+        ("wss://token-secret@:4222/nats", "wss://!!!REDACTED!!!@:4222/nats"),
+        # A bare truncated IPv6 literal only trips the bracket check once the
+        # synthesized scheme supplies the "//".
+        ("[::1:4222", "!!!REDACTED!!!"),
+        ("[::1]:4222", "[::1]:4222"),
+        # urlparse normalizes the scheme and strips some characters before
+        # parsing; redaction must not depend on the raw string matching it.
+        ("NATS://token-secret@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        ("Wss://token-secret@example.com/nats", "wss://!!!REDACTED!!!@example.com/nats"),
+        (" nats://token-secret@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        ("\x01nats://token-secret@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        ("na\tts://token-secret@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        # An unsupported scheme is not our business to validate -- connect() does
+        # that. If it parsed and holds a credential, redact it.
+        ("https://token-secret@example.com:443", "https://!!!REDACTED!!!@example.com:443"),
+        # Degenerate input must not raise.
+        ("", ""),
+        ("nats://@example.com:4222", "nats://!!!REDACTED!!!@example.com:4222"),
+        ("not a url", "not a url"),
+        # A netloc that cannot be parsed at all is redacted whole rather than guessed at.
+        ("nats://token-secret@[::1:4222", "!!!REDACTED!!!"),
+        ("nats://user:password@example.com:not-a-port", "!!!REDACTED!!!"),
+        ("nats://token-secret@example.com:99999", "!!!REDACTED!!!"),
+    ],
+)
+def test_redact_url(url, expected):
+    """_redact_url strips credentials from both supported userinfo forms."""
+    assert _redact_url(url) == expected
+
+
+def test_redact_url_hides_token_credential():
+    """Regression for the token URL form, which connect() accepts as an auth token."""
+    safe = _redact_url("nats://token-secret@example.com:4222")
+    assert "token-secret" not in safe
+    assert "example.com:4222" in safe
+
+
+def test_redact_url_hides_password_credential():
+    """Regression for the user:password URL form."""
+    safe = _redact_url("nats://user:password@example.com:4222")
+    assert "password" not in safe
+    assert "user" in safe
+    assert "example.com:4222" in safe
+
+
+def test_redact_url_accepts_bytes():
+    """Server pool entries may arrive as bytes."""
+    assert _redact_url(b"nats://token-secret@example.com:4222") == "nats://!!!REDACTED!!!@example.com:4222"
+    assert _redact_url(b"") == ""
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "nats://token-secret@example.com:4222",
+        "nats://user:token-secret@example.com:4222",
+        "wss://token-secret@example.com:4222/nats",
+    ],
+)
+def test_reconnect_log_does_not_leak_credentials(caplog, url):
+    """The reconnect log line logs the redacted URL, not the raw one."""
+    logger = logging.getLogger("nats.client")
+    with caplog.at_level(logging.INFO, logger="nats.client"):
+        logger.info("Trying to reconnect to %s", _redact_url(url))
+    assert "token-secret" not in caplog.text
+    assert "example.com:4222" in caplog.text

@@ -3786,6 +3786,33 @@ class NoAuthUserClientTest(NoAuthUserServerTestCase):
 
 class ClientDisconnectTest(SingleServerTestCase):
     @async_test
+    async def test_reconnect_on_unexpected_read_loop_error(self):
+        reconnected = asyncio.Future()
+
+        async def reconnected_cb():
+            if not reconnected.done():
+                reconnected.set_result(True)
+
+        nc = await nats.connect(reconnected_cb=reconnected_cb, reconnect_time_wait=0.1)
+        await nc.subscribe("foo")
+        await nc.flush()
+
+        parse = nc._ps.parse
+
+        async def failing_parse(data=b""):
+            nc._ps.parse = parse
+            raise TypeError("unexpected")
+
+        nc._ps.parse = failing_parse
+        with self.assertLogs("nats.aio.client", level="ERROR"):
+            await nc.publish("foo", b"bar")
+            await asyncio.wait_for(reconnected, 5)
+
+        self.assertTrue(nc.is_connected)
+        await nc.flush()
+        await nc.close()
+
+    @async_test
     async def test_close_while_disconnected(self):
         reconnected = asyncio.Future()
         disconnected = asyncio.Future()

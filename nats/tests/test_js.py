@@ -371,6 +371,24 @@ class PublishTest(SingleJetStreamServerTestCase):
 
 class PullSubscribeTest(SingleJetStreamServerTestCase):
     @async_test
+    async def test_pull_subscribe_uses_config_name(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+        await js.add_stream(name="pname", subjects=["pname"])
+
+        config = nats.js.api.ConsumerConfig(name="myconsumer")
+        sub = await js.pull_subscribe("pname", config=config)
+        info = await sub.consumer_info()
+        assert info.name == "myconsumer"
+        assert info.config.durable_name is None
+
+        await js.publish("pname", b"hello")
+        msgs = await sub.fetch(1)
+        assert msgs[0].metadata.consumer == "myconsumer"
+
+        await nc.close()
+
+    @async_test
     async def test_auto_create_consumer(self):
         nc = NATS()
         await nc.connect()

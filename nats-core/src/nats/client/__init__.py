@@ -1402,9 +1402,9 @@ class Client(AbstractAsyncContextManager["Client"]):
 
         pending, self._pending_messages = self._pending_messages, []
         self._pending_bytes = 0
-        
+
         await self._connection.write(b"".join(pending))
-        
+
     async def _ping(self) -> None:
         """Send a PING to the server."""
         self._pong_waker.clear()

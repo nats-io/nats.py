@@ -4977,7 +4977,9 @@ async def test_object_get_preserves_link_destination(link_depth, output):
                 assert result.data == b""
             assert result.info.name == "file"
             assert result.info.bucket == "bucket0"
-            js.subscribe.assert_awaited_once_with(subject="$O.bucket0.C.data", ordered_consumer=True)
+            js.subscribe.assert_awaited_once_with(
+                subject="$O.bucket0.C.data", stream="OBJ_bucket0", ordered_consumer=True
+            )
             sub.unsubscribe.assert_awaited_once_with()
         finally:
             if output == "text":

@@ -371,6 +371,24 @@ class PublishTest(SingleJetStreamServerTestCase):
 
 class PullSubscribeTest(SingleJetStreamServerTestCase):
     @async_test
+    async def test_pull_subscribe_uses_config_name(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+        await js.add_stream(name="pname", subjects=["pname"])
+
+        config = nats.js.api.ConsumerConfig(name="myconsumer")
+        sub = await js.pull_subscribe("pname", config=config)
+        info = await sub.consumer_info()
+        assert info.name == "myconsumer"
+        assert info.config.durable_name is None
+
+        await js.publish("pname", b"hello")
+        msgs = await sub.fetch(1)
+        assert msgs[0].metadata.consumer == "myconsumer"
+
+        await nc.close()
+
+    @async_test
     async def test_auto_create_consumer(self):
         nc = NATS()
         await nc.connect()
@@ -3931,6 +3949,27 @@ class KVTest(SingleJetStreamServerTestCase):
 
         entry = await kv.get("age")
         assert entry.revision == 10
+
+    @async_test
+    async def test_kv_delete_with_wrong_last_revision(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+
+        kv = await js.create_key_value(bucket="TEST_DELETE_LAST", history=5)
+        seq = await kv.put("key", b"value")
+        await kv.put("key", b"newer")
+
+        with pytest.raises(KeyWrongLastSequenceError, match="nats: wrong last sequence: 2"):
+            await kv.delete("key", last=seq)
+
+        entry = await kv.get("key")
+        assert entry.value == b"newer"
+
+        assert await kv.delete("key", last=entry.revision)
+        with pytest.raises(KeyNotFoundError):
+            await kv.get("key")
+
+        await nc.close()
 
     @async_test
     async def test_kv_direct_get_msg(self):

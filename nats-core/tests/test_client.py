@@ -4758,7 +4758,9 @@ async def test_force_flush_concurrent_publish_no_drop_or_repeat(count: int, payl
         client = await connect(f"nats://{host}:{port}", timeout=2.0, allow_reconnect=False)
         try:
             # Shrink the send buffer and write buffer limit so drain() suspends during burst publishes.
-            writer = client._connection._writer
+            connection = client._connection
+            assert isinstance(connection, TcpConnection)
+            writer = connection._writer
             assert writer is not None
             sock = writer.transport.get_extra_info("socket")
             if sock is not None:

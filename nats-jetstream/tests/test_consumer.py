@@ -929,7 +929,7 @@ async def test_update_consumer_with_filter_subjects(jetstream: JetStream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_messages, threshold_messages", [(1, None), (1, 1), (2, None)])
+@pytest.mark.parametrize("max_messages, threshold_messages", [(1, None), (1, 1), (2, None), (3, None)])
 async def test_messages_refill_small_batches(jetstream: JetStream, max_messages: int, threshold_messages: int | None):
     """Test that small batches keep refilling with default or explicit thresholds."""
     stream = await jetstream.create_stream(name="test_small_batches", subjects=["SMALL.*"])

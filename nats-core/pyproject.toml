@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "nats-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "NATS core implementation in Python"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -42,11 +42,11 @@ module-name = "nats.client"
 dev = [
   "nats-server",
   "nkeys>=0.1.0",
-  "pytest>=7.0.0",
+  "pytest>=9.0.3",
   "pytest-asyncio>=0.21.0",
+  "pytest-benchmark>=5.2.1",
   "pytest-cov>=7.0.0",
   "pytest-xdist>=3.0.0",
-  "pytest-benchmark>=5.2.1",
   "websockets>=16.0",
 ]
 

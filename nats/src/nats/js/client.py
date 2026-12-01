@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from email.parser import BytesParser
 from secrets import token_hex
 from typing import (
     TYPE_CHECKING,
@@ -116,7 +115,6 @@ class JetStreamContext(JetStreamManager):
             self._prefix = f"$JS.{domain}.API"
         self._nc = conn
         self._timeout = timeout
-        self._hdr_parser = BytesParser()
 
         self._async_reply_prefix: Optional[bytearray] = None
         self._publish_async_futures: Dict[str, asyncio.Future] = {}

@@ -21,6 +21,7 @@ from nats.aio.client import Client as NATS
 from nats.aio.errors import *
 from nats.aio.msg import Msg
 from nats.errors import *
+from nats.js.client import JetStreamContext
 from nats.js.errors import *
 
 import nats
@@ -115,6 +116,81 @@ class APIDataClassTest(unittest.TestCase):
         updated = config.evolve(metadata={"owner": "updated"})
         assert updated.metadata == {"owner": "updated"}
         assert config.metadata == {"owner": "original"}
+
+
+class CallbackTest(unittest.TestCase):
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+
+    def tearDown(self):
+        self.loop.close()
+
+    @async_test
+    async def test_sequence_mismatch_error_callback_exception_is_protected(self):
+        nc = NATS()
+        callback_errors = []
+
+        async def bad_error_cb(error):
+            callback_errors.append(error)
+            raise RuntimeError("bad error callback")
+
+        class MismatchMessage:
+            headers = {nats.js.api.Header.LAST_CONSUMER: "1"}
+
+        nc._error_cb = bad_error_cb
+        jsi = JetStreamContext._JSI(
+            js=nc.jetstream(),
+            conn=nc,
+            stream="stream",
+            ordered=False,
+            psub=None,
+            sub=None,
+            ccreq=None,
+        )
+        jsi._cmeta = "$JS.ACK.stream.consumer.1.2.3.1700000000000000000.0"
+
+        with self.assertLogs("nats.aio.client", level="ERROR"):
+            await jsi.check_for_sequence_mismatch(MismatchMessage())
+
+        self.assertEqual(len(callback_errors), 1)
+        self.assertIsInstance(callback_errors[0], ConsumerSequenceMismatchError)
+
+    @async_test
+    async def test_recreate_consumer_error_callback_exception_is_protected(self):
+        nc = NATS()
+        callback_errors = []
+
+        async def bad_error_cb(error):
+            callback_errors.append(error)
+            raise RuntimeError("bad error callback")
+
+        class FailingJetStreamManager:
+            async def add_consumer(self, stream, config, timeout):
+                raise RuntimeError("consumer recreation failed")
+
+        class FailingJetStream:
+            _jsm = FailingJetStreamManager()
+            _timeout = 1
+
+        class PushSubscription:
+            _consumer = None
+
+        nc._error_cb = bad_error_cb
+        jsi = JetStreamContext._JSI(
+            js=FailingJetStream(),
+            conn=nc,
+            stream="stream",
+            ordered=True,
+            psub=PushSubscription(),
+            sub=None,
+            ccreq=None,
+        )
+
+        with self.assertLogs("nats.aio.client", level="ERROR"):
+            await jsi.recreate_consumer()
+
+        self.assertEqual(len(callback_errors), 1)
+        self.assertEqual(str(callback_errors[0]), "consumer recreation failed")
 
 
 class PublishTest(SingleJetStreamServerTestCase):
@@ -294,6 +370,24 @@ class PublishTest(SingleJetStreamServerTestCase):
 
 
 class PullSubscribeTest(SingleJetStreamServerTestCase):
+    @async_test
+    async def test_pull_subscribe_uses_config_name(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+        await js.add_stream(name="pname", subjects=["pname"])
+
+        config = nats.js.api.ConsumerConfig(name="myconsumer")
+        sub = await js.pull_subscribe("pname", config=config)
+        info = await sub.consumer_info()
+        assert info.name == "myconsumer"
+        assert info.config.durable_name is None
+
+        await js.publish("pname", b"hello")
+        msgs = await sub.fetch(1)
+        assert msgs[0].metadata.consumer == "myconsumer"
+
+        await nc.close()
+
     @async_test
     async def test_auto_create_consumer(self):
         nc = NATS()
@@ -1641,6 +1735,41 @@ class JSMTest(SingleJetStreamServerTestCase):
             await jsm.delete_consumer("ctests", cinfo.name)
 
         await nc.close()
+
+    @async_test
+    async def test_jsm_get_msg_utf8_headers(self):
+        nc = NATS()
+        await nc.connect()
+        try:
+            js = nc.jetstream()
+            jsm = nc.jsm()
+            await js.add_stream(name="utf8-headers", subjects=["headers.utf8"], allow_direct=True)
+
+            for value in ("ABC-123", "ABC£DEF", "Svågertorp", "東京"):
+                headers = {
+                    "X-Identifier": value,
+                    "ascii": "bar",
+                    "empty": "",
+                    "colons": "a:b:c",
+                    "encoded-word": "=?UTF-8?B?w6Q=?=",
+                }
+                ack = await js.publish("headers.utf8", b"payload", headers=headers)
+
+                direct = await js.get_msg("utf8-headers", seq=ack.seq, direct=True)
+                assert {key: direct.headers[key] for key in headers} == headers
+
+                for manager in (js, jsm):
+                    for lookup in ({"seq": ack.seq}, {"subject": "headers.utf8"}):
+                        msg = await manager.get_msg("utf8-headers", **lookup)
+                        assert msg.data == b"payload"
+                        assert msg.headers == headers
+                        assert json.loads(json.dumps(msg.headers)) == headers
+
+            ack = await js.publish("headers.utf8", b"no headers")
+            msg = await jsm.get_msg("utf8-headers", seq=ack.seq)
+            assert msg.headers is None
+        finally:
+            await nc.close()
 
     @async_test
     async def test_jsm_get_delete_msg(self):
@@ -3925,6 +4054,27 @@ class KVTest(SingleJetStreamServerTestCase):
         assert entry.revision == 10
 
     @async_test
+    async def test_kv_delete_with_wrong_last_revision(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+
+        kv = await js.create_key_value(bucket="TEST_DELETE_LAST", history=5)
+        seq = await kv.put("key", b"value")
+        await kv.put("key", b"newer")
+
+        with pytest.raises(KeyWrongLastSequenceError, match="nats: wrong last sequence: 2"):
+            await kv.delete("key", last=seq)
+
+        entry = await kv.get("key")
+        assert entry.value == b"newer"
+
+        assert await kv.delete("key", last=entry.revision)
+        with pytest.raises(KeyNotFoundError):
+            await kv.get("key")
+
+        await nc.close()
+
+    @async_test
     async def test_kv_direct_get_msg(self):
         errors = []
 
@@ -4512,6 +4662,18 @@ class KVTest(SingleJetStreamServerTestCase):
             b"3",
             headers={nats.js.api.Header.EXPECTED_LAST_SUBJECT_SEQUENCE: "4"},
         )
+
+        await nc.close()
+
+    @async_test
+    async def test_kv_placement(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+
+        placement = nats.js.api.Placement(tags=["kv"])
+        await js.create_key_value(bucket="TEST_PLACEMENT", placement=placement)
+        sinfo = await js.stream_info("KV_TEST_PLACEMENT")
+        assert sinfo.config.placement == placement
 
         await nc.close()
 

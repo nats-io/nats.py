@@ -314,6 +314,32 @@ class WebSocketTest(SingleWebSocketServerTestCase):
 
         await nc.close()
 
+    @async_test
+    async def test_compression_disabled_by_default(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        nc = await nats.connect("ws://localhost:8080")
+        self.assertEqual(nc._transport._ws.compress, 0)
+        await nc.close()
+
+    @async_test
+    async def test_compression(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        nc = await nats.connect("ws://localhost:8080", ws_compression=True)
+        self.assertEqual(nc._transport._ws.compress, 15)
+
+        sub = await nc.subscribe("foo")
+        await nc.flush()
+        payload = b"A" * 1024
+        await nc.publish("foo", payload)
+        msg = await sub.next_msg()
+        self.assertEqual(msg.data, payload)
+
+        await nc.close()
+
 
 class WebSocketTLSTest(SingleWebSocketTLSServerTestCase):
     @async_test
@@ -434,6 +460,23 @@ class WebSocketTLSTest(SingleWebSocketTLSServerTestCase):
 
         msg = await sub.next_msg(timeout=1.0)
         assert msg.data == b"TLS test message"
+
+        await nc.close()
+
+    @async_test
+    async def test_compression(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        nc = await nats.connect("wss://localhost:8081", tls=self.ssl_ctx, ws_compression=True)
+        self.assertEqual(nc._transport._ws.compress, 15)
+
+        sub = await nc.subscribe("foo")
+        await nc.flush()
+        payload = b"A" * 1024
+        await nc.publish("foo", payload)
+        msg = await sub.next_msg()
+        self.assertEqual(msg.data, payload)
 
         await nc.close()
 

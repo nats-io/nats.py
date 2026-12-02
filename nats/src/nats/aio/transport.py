@@ -199,7 +199,7 @@ class TcpTransport(Transport):
 
 
 class WebSocketTransport(Transport):
-    def __init__(self, ws_headers: Optional[Dict[str, List[str]]] = None):
+    def __init__(self, ws_headers: Optional[Dict[str, List[str]]] = None, ws_compression: bool = False):
         if not aiohttp:
             raise ImportError("Could not import aiohttp transport, please install it with `pip install aiohttp`")
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -208,11 +208,19 @@ class WebSocketTransport(Transport):
         self._close_task = asyncio.Future()
         self._using_tls: Optional[bool] = None
         self._ws_headers = ws_headers
+        # zlib window bits offered for permessage-deflate; 0 disables it.
+        self._ws_compress = 15 if ws_compression else 0
 
     async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):
         headers = self._get_custom_headers()
         # for websocket library, the uri must contain the scheme already
-        self._ws = await self._client.ws_connect(uri.geturl(), timeout=connect_timeout, headers=headers, max_msg_size=0)
+        self._ws = await self._client.ws_connect(
+            uri.geturl(),
+            timeout=connect_timeout,
+            headers=headers,
+            max_msg_size=0,
+            compress=self._ws_compress,
+        )
         self._using_tls = False
 
     async def connect_tls(
@@ -234,6 +242,7 @@ class WebSocketTransport(Transport):
             timeout=connect_timeout,
             headers=headers,
             max_msg_size=0,
+            compress=self._ws_compress,
         )
         self._using_tls = True
 

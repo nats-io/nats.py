@@ -454,6 +454,7 @@ class Client:
         reconnect_to_server_handler: Optional[ReconnectToServerHandler] = None,
         lame_duck_mode_cb: Optional[Callback] = None,
         skip_subject_validation: bool = False,
+        ws_compression: bool = False,
     ) -> None:
         """
         Establishes a connection to NATS.
@@ -470,6 +471,8 @@ class Client:
             reply subjects and queue groups on publish, subscribe and request.
             Not recommended: the performance gain is minimal and it removes the
             protection against CRLF injection into the protocol stream.
+        :param ws_compression: Request permessage-deflate compression on WebSocket
+            connections. Used only if the server has WebSocket compression enabled.
 
         Connecting setting all callbacks::
 
@@ -599,6 +602,7 @@ class Client:
         self.options["drain_timeout"] = drain_timeout
         self.options["tls_handshake_first"] = tls_handshake_first
         self.options["ws_connection_headers"] = ws_connection_headers
+        self.options["ws_compression"] = ws_compression
         self.options["skip_subject_validation"] = skip_subject_validation
         self._skip_subject_validation = skip_subject_validation
 
@@ -1573,7 +1577,10 @@ class Client:
         self._transport_encrypted = False
         websocket = s.uri.scheme in ("ws", "wss")
         if websocket:
-            self._transport = WebSocketTransport(ws_headers=self.options["ws_connection_headers"])
+            self._transport = WebSocketTransport(
+                ws_headers=self.options["ws_connection_headers"],
+                ws_compression=self.options["ws_compression"],
+            )
         else:
             self._transport = TcpTransport()
         if websocket and self._tls_required:

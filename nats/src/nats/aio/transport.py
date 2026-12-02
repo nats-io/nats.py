@@ -15,9 +15,9 @@ except ImportError:
 
 from nats.errors import ProtocolError
 
-# Max size of a WebSocket frame built by merging commands. The deflate window is
-# 32 KiB, so larger frames gain little compression, and the server rejects a
-# compressed frame that inflates beyond its max_payload (1 MiB by default).
+# Max size of a WebSocket frame. The deflate window is 32 KiB, so larger frames
+# gain little compression, and the server rejects a compressed frame that inflates
+# beyond its max_payload (1 MiB by default).
 WS_MAX_FRAME_SIZE = 64 * 1024
 
 
@@ -256,16 +256,11 @@ class WebSocketTransport(Transport):
         self._pending.put_nowait(payload)
 
     def writelines(self, payload):
-        # Merge commands into as few frames as possible. A command larger than
-        # WS_MAX_FRAME_SIZE is sent in its own frame.
-        frame = bytearray()
-        for message in payload:
-            if frame and len(frame) + len(message) > WS_MAX_FRAME_SIZE:
-                self.write(frame)
-                frame = bytearray()
-            frame += message
-        if frame:
-            self.write(frame)
+        # Send the commands as a byte stream in frames of WS_MAX_FRAME_SIZE. The server
+        # parses frames as one stream, so a command may span frames.
+        data = b"".join(payload)
+        for i in range(0, len(data), WS_MAX_FRAME_SIZE):
+            self.write(data[i : i + WS_MAX_FRAME_SIZE])
 
     async def read(self, buffer_size: int):
         return await self.readline()

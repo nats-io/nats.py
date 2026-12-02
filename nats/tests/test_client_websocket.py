@@ -50,24 +50,22 @@ class WebSocketTransportTest(unittest.TestCase):
         await asyncio.wait_for(nc.close(), timeout=2)
 
     @async_test
-    async def test_writelines_merges_commands_into_capped_frames(self):
+    async def test_writelines_splits_into_capped_frames(self):
         if not aiohttp_installed:
             pytest.skip("aiohttp not installed")
 
         transport = WebSocketTransport()
         small = b"PUB foo 1\r\nx\r\n"
-        large = b"x" * (WS_MAX_FRAME_SIZE + 1)
-        commands = [small] * 3 + [large] + [small] * (WS_MAX_FRAME_SIZE // len(small) + 1)
+        large = b"x" * (2 * WS_MAX_FRAME_SIZE + 1)
+        commands = [small] * 3 + [large] + [small] * 3
         transport.writelines(commands)
 
         frames = []
         while not transport._pending.empty():
             frames.append(transport._pending.get_nowait())
 
-        self.assertEqual(len(frames), 4)
-        self.assertEqual(frames[0], small * 3)
-        self.assertEqual(frames[1], large)
-        self.assertLessEqual(len(frames[2]), WS_MAX_FRAME_SIZE)
+        self.assertEqual([len(f) for f in frames[:-1]], [WS_MAX_FRAME_SIZE] * (len(frames) - 1))
+        self.assertLessEqual(len(frames[-1]), WS_MAX_FRAME_SIZE)
         self.assertEqual(b"".join(frames), b"".join(commands))
 
         transport.close()
@@ -402,6 +400,26 @@ class WebSocketTest(SingleWebSocketServerTestCase):
         for _ in range(15):
             msg = await sub.next_msg()
             self.assertEqual(msg.data, payload)
+        self.assertTrue(nc.is_connected)
+
+        await nc.close()
+
+    @async_test
+    async def test_publish_max_payload_with_compression(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        nc = await nats.connect("ws://localhost:8080", ws_compression=True)
+
+        sub = await nc.subscribe("foo")
+        await nc.flush()
+        # The PUB command is longer than max_payload, so it must span frames.
+        payload = b"A" * nc.max_payload
+        await nc.publish("foo", payload)
+        await nc.flush()
+
+        msg = await sub.next_msg()
+        self.assertEqual(msg.data, payload)
         self.assertTrue(nc.is_connected)
 
         await nc.close()

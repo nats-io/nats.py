@@ -472,9 +472,11 @@ class KeyValue:
         except Exception as e:
             raise e
 
+        init_done = False
         async for key in watcher:
             # None entry is used to signal that there is no more info.
             if not key:
+                init_done = True
                 break
 
             # Apply filters if any were provided
@@ -486,6 +488,9 @@ class KeyValue:
                 keys.append(key.key)
 
         await watcher.stop()
+
+        if not init_done:
+            raise nats.js.errors.Error("KeyValue.keys() watcher stopped before initial values completed")
 
         if not keys:
             raise nats.js.errors.NoKeysError

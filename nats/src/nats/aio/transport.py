@@ -213,7 +213,8 @@ class WebSocketTransport(Transport):
         self._close_task = asyncio.Future()
         self._using_tls: Optional[bool] = None
         self._ws_headers = ws_headers
-        # zlib window bits offered for permessage-deflate; 0 disables it.
+        # zlib window bits offered for permessage-deflate; 0 disables it. Not configurable:
+        # nats-server always negotiates the full 15-bit window.
         self._ws_compress = 15 if ws_compression else 0
 
     async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):

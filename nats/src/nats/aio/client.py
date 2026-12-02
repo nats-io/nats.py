@@ -58,7 +58,7 @@ from .subscription import (
     DEFAULT_SUB_PENDING_MSGS_LIMIT,
     Subscription,
 )
-from .transport import TcpTransport, Transport, WebSocketTransport
+from .transport import WS_MAX_FRAME_SIZE, TcpTransport, Transport, WebSocketTransport
 
 try:
     from importlib.metadata import version
@@ -455,6 +455,7 @@ class Client:
         lame_duck_mode_cb: Optional[Callback] = None,
         skip_subject_validation: bool = False,
         ws_compression: bool = False,
+        ws_max_frame_size: int = WS_MAX_FRAME_SIZE,
     ) -> None:
         """
         Establishes a connection to NATS.
@@ -473,6 +474,8 @@ class Client:
             protection against CRLF injection into the protocol stream.
         :param ws_compression: Request permessage-deflate compression on WebSocket
             connections. Used only if the server has WebSocket compression enabled.
+        :param ws_max_frame_size: Max size of a WebSocket frame sent to the server.
+            Capped at the server's max_payload.
 
         Connecting setting all callbacks::
 
@@ -603,6 +606,7 @@ class Client:
         self.options["tls_handshake_first"] = tls_handshake_first
         self.options["ws_connection_headers"] = ws_connection_headers
         self.options["ws_compression"] = ws_compression
+        self.options["ws_max_frame_size"] = ws_max_frame_size
         self.options["skip_subject_validation"] = skip_subject_validation
         self._skip_subject_validation = skip_subject_validation
 
@@ -1580,6 +1584,7 @@ class Client:
             self._transport = WebSocketTransport(
                 ws_headers=self.options["ws_connection_headers"],
                 ws_compression=self.options["ws_compression"],
+                max_frame_size=self.options["ws_max_frame_size"],
             )
         else:
             self._transport = TcpTransport()
@@ -2338,6 +2343,9 @@ class Client:
 
         if "max_payload" in self._server_info:
             self._max_payload = self._server_info["max_payload"]
+
+        if isinstance(self._transport, WebSocketTransport):
+            self._transport.max_frame_size = min(self.options["ws_max_frame_size"], self._max_payload)
 
         if "client_id" in self._server_info:
             self._client_id = self._server_info["client_id"]

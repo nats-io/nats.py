@@ -71,6 +71,25 @@ class WebSocketTransportTest(unittest.TestCase):
         transport.close()
         await transport.wait_closed()
 
+    @async_test
+    async def test_writelines_respects_max_frame_size(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        transport = WebSocketTransport(max_frame_size=1000)
+        commands = [b"x" * 700] * 5
+        transport.writelines(commands)
+
+        frames = []
+        while not transport._pending.empty():
+            frames.append(transport._pending.get_nowait())
+
+        self.assertEqual([len(f) for f in frames], [1000, 1000, 1000, 500])
+        self.assertEqual(b"".join(frames), b"".join(commands))
+
+        transport.close()
+        await transport.wait_closed()
+
 
 class WebSocketTest(SingleWebSocketServerTestCase):
     @async_test
@@ -423,6 +442,38 @@ class WebSocketTest(SingleWebSocketServerTestCase):
         self.assertTrue(nc.is_connected)
 
         await nc.close()
+
+    @async_test
+    async def test_max_frame_size_capped_by_server_max_payload(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        nc = await nats.connect("ws://localhost:8080", ws_max_frame_size=1000)
+        self.assertEqual(nc._transport.max_frame_size, 1000)
+        await nc.close()
+
+        server = NATSD(port=4223, http_port=8223, config_file=get_config_file("conf/ws_small_payload.conf"))
+        start_natsd(server)
+        try:
+            nc = await nats.connect("ws://localhost:8082", ws_compression=True)
+            self.assertEqual(nc.max_payload, 16384)
+            self.assertEqual(nc._transport.max_frame_size, 16384)
+
+            sub = await nc.subscribe("foo")
+            await nc.flush()
+            # 10 x 4000 bytes inflates beyond max_payload if sent as one frame.
+            for _ in range(10):
+                await nc.publish("foo", b"A" * 4000)
+            await nc.flush()
+
+            for _ in range(10):
+                msg = await sub.next_msg()
+                self.assertEqual(msg.data, b"A" * 4000)
+            self.assertTrue(nc.is_connected)
+
+            await nc.close()
+        finally:
+            server.stop()
 
 
 class WebSocketTLSTest(SingleWebSocketTLSServerTestCase):

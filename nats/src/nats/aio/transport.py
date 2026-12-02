@@ -15,9 +15,8 @@ except ImportError:
 
 from nats.errors import ProtocolError
 
-# Max size of a WebSocket frame. The deflate window is 32 KiB, so larger frames
-# gain little compression, and the server rejects a compressed frame that inflates
-# beyond its max_payload (1 MiB by default).
+# Default max size of a WebSocket frame. The deflate window is 32 KiB, so larger
+# frames gain little compression.
 WS_MAX_FRAME_SIZE = 64 * 1024
 
 
@@ -204,7 +203,12 @@ class TcpTransport(Transport):
 
 
 class WebSocketTransport(Transport):
-    def __init__(self, ws_headers: Optional[Dict[str, List[str]]] = None, ws_compression: bool = False):
+    def __init__(
+        self,
+        ws_headers: Optional[Dict[str, List[str]]] = None,
+        ws_compression: bool = False,
+        max_frame_size: int = WS_MAX_FRAME_SIZE,
+    ):
         if not aiohttp:
             raise ImportError("Could not import aiohttp transport, please install it with `pip install aiohttp`")
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -216,6 +220,9 @@ class WebSocketTransport(Transport):
         # zlib window bits offered for permessage-deflate; 0 disables it. Not configurable:
         # nats-server always negotiates the full 15-bit window.
         self._ws_compress = 15 if ws_compression else 0
+        # The client lowers this to the server's max_payload: the server rejects a
+        # compressed frame that inflates beyond it.
+        self.max_frame_size = max_frame_size
 
     async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):
         headers = self._get_custom_headers()
@@ -256,11 +263,11 @@ class WebSocketTransport(Transport):
         self._pending.put_nowait(payload)
 
     def writelines(self, payload):
-        # Send the commands as a byte stream in frames of WS_MAX_FRAME_SIZE. The server
+        # Send the commands as a byte stream in frames of max_frame_size. The server
         # parses frames as one stream, so a command may span frames.
         data = b"".join(payload)
-        for i in range(0, len(data), WS_MAX_FRAME_SIZE):
-            self.write(data[i : i + WS_MAX_FRAME_SIZE])
+        for i in range(0, len(data), self.max_frame_size):
+            self.write(data[i : i + self.max_frame_size])
 
     async def read(self, buffer_size: int):
         return await self.readline()

@@ -4,7 +4,7 @@ from unittest import mock
 
 import pytest
 from nats.aio.errors import *
-from nats.aio.transport import WebSocketTransport
+from nats.aio.transport import WS_MAX_FRAME_SIZE, WebSocketTransport
 from nats.errors import NoServersError
 
 import nats
@@ -48,6 +48,30 @@ class WebSocketTransportTest(unittest.TestCase):
                 )
 
         await asyncio.wait_for(nc.close(), timeout=2)
+
+    @async_test
+    async def test_writelines_merges_commands_into_capped_frames(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        transport = WebSocketTransport()
+        small = b"PUB foo 1\r\nx\r\n"
+        large = b"x" * (WS_MAX_FRAME_SIZE + 1)
+        commands = [small] * 3 + [large] + [small] * (WS_MAX_FRAME_SIZE // len(small) + 1)
+        transport.writelines(commands)
+
+        frames = []
+        while not transport._pending.empty():
+            frames.append(transport._pending.get_nowait())
+
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(frames[0], small * 3)
+        self.assertEqual(frames[1], large)
+        self.assertLessEqual(len(frames[2]), WS_MAX_FRAME_SIZE)
+        self.assertEqual(b"".join(frames), b"".join(commands))
+
+        transport.close()
+        await transport.wait_closed()
 
 
 class WebSocketTest(SingleWebSocketServerTestCase):
@@ -337,6 +361,48 @@ class WebSocketTest(SingleWebSocketServerTestCase):
         await nc.publish("foo", payload)
         msg = await sub.next_msg()
         self.assertEqual(msg.data, payload)
+
+        await nc.close()
+
+    @async_test
+    async def test_flush_merged_commands_in_order(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        nc = await nats.connect("ws://localhost:8080")
+
+        sub = await nc.subscribe("foo")
+        await nc.flush()
+        for i in range(1000):
+            await nc.publish("foo", str(i).encode())
+        await nc.flush()
+
+        for i in range(1000):
+            msg = await sub.next_msg()
+            self.assertEqual(msg.data, str(i).encode())
+
+        await nc.close()
+
+    @async_test
+    async def test_flush_larger_than_max_payload_with_compression(self):
+        if not aiohttp_installed:
+            pytest.skip("aiohttp not installed")
+
+        nc = await nats.connect("ws://localhost:8080", ws_compression=True)
+        self.assertEqual(nc._transport._ws.compress, 15)
+
+        sub = await nc.subscribe("foo")
+        await nc.flush()
+        # 15 x 100 KB inflates beyond the server's 1 MiB max_payload if sent as one frame.
+        payload = b"A" * 100_000
+        for _ in range(15):
+            await nc.publish("foo", payload)
+        await nc.flush()
+
+        for _ in range(15):
+            msg = await sub.next_msg()
+            self.assertEqual(msg.data, payload)
+        self.assertTrue(nc.is_connected)
 
         await nc.close()
 

@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from email.parser import BytesParser
 from secrets import token_hex
 from typing import (
     TYPE_CHECKING,
@@ -116,7 +115,6 @@ class JetStreamContext(JetStreamManager):
             self._prefix = f"$JS.{domain}.API"
         self._nc = conn
         self._timeout = timeout
-        self._hdr_parser = BytesParser()
 
         self._async_reply_prefix: Optional[bytearray] = None
         self._publish_async_futures: Dict[str, asyncio.Future] = {}
@@ -624,6 +622,8 @@ class JetStreamContext(JetStreamManager):
             if durable:
                 config.name = durable
                 config.durable_name = durable
+            elif config.name:
+                consumer_name = config.name
             else:
                 consumer_name = self._nc._nuid.next().decode()
                 config.name = consumer_name
@@ -869,7 +869,7 @@ class JetStreamContext(JetStreamManager):
                         consumer_sequence=dseq,
                         last_consumer_sequence=ldseq,
                     )
-                    await self._conn._error_cb(ecs)
+                    await self._conn._run_error_callback(ecs)
             return did_reset
 
         async def reset_ordered_consumer(self, sseq: Optional[int]) -> bool:
@@ -906,6 +906,7 @@ class JetStreamContext(JetStreamManager):
             config.deliver_subject = new_deliver
             config.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
             config.opt_start_seq = sseq
+            config.opt_start_time = None
             self._ccreq = config
 
             # Handle the creation of new consumer in a background task
@@ -920,7 +921,7 @@ class JetStreamContext(JetStreamManager):
                 cinfo = await self._js._jsm.add_consumer(self._stream, config=self._ccreq, timeout=self._js._timeout)
                 self._psub._consumer = cinfo.name
             except Exception as err:
-                await self._conn._error_cb(err)
+                await self._conn._run_error_callback(err)
 
     class PushSubscription(Subscription):
         """
@@ -1247,6 +1248,7 @@ class JetStreamContext(JetStreamManager):
             while not queue.empty():
                 try:
                     msg = queue.get_nowait()
+                    queue.task_done()
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:
@@ -1352,6 +1354,7 @@ class JetStreamContext(JetStreamManager):
             while not queue.empty():
                 try:
                     msg = queue.get_nowait()
+                    queue.task_done()
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:
@@ -1655,6 +1658,7 @@ class JetStreamContext(JetStreamManager):
             deny_delete=True,
             discard=api.DiscardPolicy.NEW,
             duplicate_window=duplicate_window,
+            placement=config.placement,
             max_age=config.ttl,
             max_bytes=config.max_bytes,
             max_consumers=-1,

@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from email.parser import BytesParser
 from secrets import token_hex
 from typing import (
     TYPE_CHECKING,
@@ -37,6 +36,7 @@ from nats.js import api
 from nats.js.errors import (
     BadBucketError,
     BucketNotFoundError,
+    FetchDisconnectedError,
     FetchTimeoutError,
     InvalidBucketNameError,
     NotFoundError,
@@ -115,7 +115,6 @@ class JetStreamContext(JetStreamManager):
             self._prefix = f"$JS.{domain}.API"
         self._nc = conn
         self._timeout = timeout
-        self._hdr_parser = BytesParser()
 
         self._async_reply_prefix: Optional[bytearray] = None
         self._publish_async_futures: Dict[str, asyncio.Future] = {}
@@ -326,7 +325,7 @@ class JetStreamContext(JetStreamManager):
         :param stream: Name of the stream to which the subscription should be bound. If not set,
           then the client will automatically look it up based on the subject.
         :param manual_ack: Disables auto acking for async subscriptions.
-        :param ordered_consumer: Enable ordered consumer mode.
+        :param ordered_consumer: Enable ordered consumer mode. Not available with durable consumers or queue groups.
         :param idle_heartbeat: Enable Heartbeats for a consumer to detect failures.
         :param flow_control: Enable Flow Control for a consumer.
 
@@ -364,6 +363,12 @@ class JetStreamContext(JetStreamManager):
                 asyncio.run(main())
 
         """
+        if ordered_consumer:
+            if durable or (config and config.durable_name):
+                raise nats.js.errors.Error("durable cannot be set for an ordered consumer")
+            if queue or (config and config.deliver_group):
+                raise nats.js.errors.Error("queue cannot be set for an ordered consumer")
+
         if stream is None:
             stream = await self._jsm.find_stream_name_by_subject(subject)
 
@@ -489,6 +494,12 @@ class JetStreamContext(JetStreamManager):
         pending_bytes_limit: int = DEFAULT_JS_SUB_PENDING_BYTES_LIMIT,
     ) -> PushSubscription:
         """Push-subscribe to an existing consumer."""
+        if ordered_consumer:
+            if config.durable_name:
+                raise nats.js.errors.Error("durable cannot be set for an ordered consumer")
+            if config.deliver_group:
+                raise nats.js.errors.Error("queue cannot be set for an ordered consumer")
+
         # By default, async subscribers wrap the original callback and
         # auto ack the messages as they are delivered.
         #
@@ -611,6 +622,8 @@ class JetStreamContext(JetStreamManager):
             if durable:
                 config.name = durable
                 config.durable_name = durable
+            elif config.name:
+                consumer_name = config.name
             else:
                 consumer_name = self._nc._nuid.next().decode()
                 config.name = consumer_name
@@ -836,8 +849,8 @@ class JetStreamContext(JetStreamManager):
             if not self._cmeta:
                 return None
 
-            tokens = msg._get_metadata_fields(self._cmeta)
-            dseq = int(tokens[6])  # consumer sequence
+            meta = Msg.Metadata._from_reply(self._cmeta)
+            dseq = meta.sequence.consumer
             ldseq = None
             if msg.headers:
                 ldseq_str = msg.headers.get(api.Header.LAST_CONSUMER)
@@ -846,7 +859,7 @@ class JetStreamContext(JetStreamManager):
             did_reset = None
 
             if ldseq != dseq:
-                sseq = int(tokens[5])  # stream sequence
+                sseq = meta.sequence.stream
 
                 if self._ordered:
                     did_reset = await self.reset_ordered_consumer(self._sseq + 1)
@@ -856,7 +869,7 @@ class JetStreamContext(JetStreamManager):
                         consumer_sequence=dseq,
                         last_consumer_sequence=ldseq,
                     )
-                    await self._conn._error_cb(ecs)
+                    await self._conn._run_error_callback(ecs)
             return did_reset
 
         async def reset_ordered_consumer(self, sseq: Optional[int]) -> bool:
@@ -893,6 +906,7 @@ class JetStreamContext(JetStreamManager):
             config.deliver_subject = new_deliver
             config.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
             config.opt_start_seq = sseq
+            config.opt_start_time = None
             self._ccreq = config
 
             # Handle the creation of new consumer in a background task
@@ -907,7 +921,7 @@ class JetStreamContext(JetStreamManager):
                 cinfo = await self._js._jsm.add_consumer(self._stream, config=self._ccreq, timeout=self._js._timeout)
                 self._psub._consumer = cinfo.name
             except Exception as err:
-                await self._conn._error_cb(err)
+                await self._conn._run_error_callback(err)
 
     class PushSubscription(Subscription):
         """
@@ -1122,6 +1136,38 @@ class JetStreamContext(JetStreamManager):
             info = await self._js._jsm.consumer_info(self._stream, self._consumer)
             return info
 
+        async def _next_msg(self, timeout: Optional[float], connection_lost: asyncio.Future[None]) -> Msg:
+            """
+            Waits for the next message like ``Subscription.next_msg``, but stops
+            with ``FetchDisconnectedError`` as soon as the connection is lost:
+            the server drops pending pull requests on a reconnect, so no reply
+            would arrive before the timeout (or ever, without one).
+            """
+            if connection_lost.done() and not self._nc.is_closed:
+                raise FetchDisconnectedError
+
+            interrupted = False
+
+            def interrupt(_: asyncio.Future[None]) -> None:
+                # Unblock the in-flight next_msg calls the same way Client._close
+                # does. A call that already took a message still returns it.
+                nonlocal interrupted
+                interrupted = True
+                for fut in list(self._sub._pending_next_msgs_calls.values()):
+                    fut.cancel()
+
+            connection_lost.add_done_callback(interrupt)
+            try:
+                return await self._sub.next_msg(timeout=timeout)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if not interrupted or (hasattr(task, "cancelling") and task.cancelling()):
+                    # Cancelled by the caller, not by the disconnect.
+                    raise
+                raise FetchDisconnectedError
+            finally:
+                connection_lost.remove_done_callback(interrupt)
+
         async def fetch(
             self,
             batch: int = 1,
@@ -1143,6 +1189,10 @@ class JetStreamContext(JetStreamManager):
                 many unacknowledged messages. Requires ``PriorityPolicy.OVERFLOW``.
             :param priority: Priority of this request from 0 (highest) to 9.
                 Requires ``PriorityPolicy.PRIORITIZED``.
+            :raises nats.js.errors.FetchDisconnectedError: The connection was lost
+                while waiting and no messages had arrived yet. The server does not
+                keep the pull request across a reconnect, so call fetch again.
+                This is a subclass of ``nats.errors.TimeoutError``.
 
             ::
 
@@ -1181,16 +1231,22 @@ class JetStreamContext(JetStreamManager):
                 raise ValueError("nats: priority must be 0-9")
 
             expires = int(timeout * 1_000_000_000) - 100_000 if timeout else None
+            connection_lost = self._nc._connection_lost()
             if batch == 1:
-                msg = await self._fetch_one(expires, timeout, heartbeat, min_pending, min_ack_pending, priority)
+                msg = await self._fetch_one(
+                    expires, timeout, connection_lost, heartbeat, min_pending, min_ack_pending, priority
+                )
                 return [msg]
-            msgs = await self._fetch_n(batch, expires, timeout, heartbeat, min_pending, min_ack_pending, priority)
+            msgs = await self._fetch_n(
+                batch, expires, timeout, connection_lost, heartbeat, min_pending, min_ack_pending, priority
+            )
             return msgs
 
         async def _fetch_one(
             self,
             expires: Optional[int],
             timeout: Optional[float],
+            connection_lost: asyncio.Future[None],
             heartbeat: Optional[float] = None,
             min_pending: Optional[int] = None,
             min_ack_pending: Optional[int] = None,
@@ -1202,6 +1258,7 @@ class JetStreamContext(JetStreamManager):
             while not queue.empty():
                 try:
                     msg = queue.get_nowait()
+                    queue.task_done()
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:
@@ -1238,7 +1295,7 @@ class JetStreamContext(JetStreamManager):
                 try:
                     deadline = JetStreamContext._time_until(timeout, start_time)
                     # Wait for the response or raise timeout.
-                    msg = await self._sub.next_msg(timeout=deadline)
+                    msg = await self._next_msg(deadline, connection_lost)
 
                     # Should have received at least a processable message at this point,
                     status = JetStreamContext.is_status_msg(msg)
@@ -1271,6 +1328,8 @@ class JetStreamContext(JetStreamManager):
                         if pin_id:
                             self._pin_id = pin_id
                         return msg
+                except FetchDisconnectedError:
+                    raise
                 except asyncio.TimeoutError:
                     deadline = JetStreamContext._time_until(timeout, start_time)
                     if deadline is not None and deadline < 0:
@@ -1287,6 +1346,7 @@ class JetStreamContext(JetStreamManager):
             batch: int,
             expires: Optional[int],
             timeout: Optional[float],
+            connection_lost: asyncio.Future[None],
             heartbeat: Optional[float] = None,
             min_pending: Optional[int] = None,
             min_ack_pending: Optional[int] = None,
@@ -1304,6 +1364,7 @@ class JetStreamContext(JetStreamManager):
             while not queue.empty():
                 try:
                     msg = queue.get_nowait()
+                    queue.task_done()
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:
@@ -1342,7 +1403,7 @@ class JetStreamContext(JetStreamManager):
             await asyncio.sleep(0)
 
             try:
-                msg = await self._sub.next_msg(timeout)
+                msg = await self._next_msg(timeout, connection_lost)
             except asyncio.TimeoutError:
                 # Return any message that was already available in the internal queue.
                 if msgs:
@@ -1371,7 +1432,7 @@ class JetStreamContext(JetStreamManager):
                 try:
                     for i in range(0, needed):
                         deadline = JetStreamContext._time_until(timeout, start_time)
-                        msg = await self._sub.next_msg(timeout=deadline)
+                        msg = await self._next_msg(deadline, connection_lost)
                         status = JetStreamContext.is_status_msg(msg)
                         if status == api.StatusCode.NO_MESSAGES or status == api.StatusCode.REQUEST_TIMEOUT:
                             # No more messages after this so fallthrough
@@ -1415,12 +1476,12 @@ class JetStreamContext(JetStreamManager):
             async def send_lingering_request() -> None:
                 deadline = JetStreamContext._time_until(timeout, start_time)
                 if deadline is not None and deadline <= 0:
-                    raise asyncio.TimeoutError
+                    raise nats.errors.TimeoutError
 
                 if deadline is not None:
                     remaining_expires = int(deadline * 1_000_000_000) - 100_000
                     if remaining_expires <= 0:
-                        raise asyncio.TimeoutError
+                        raise nats.errors.TimeoutError
                 else:
                     remaining_expires = expires
                 next_req = self._build_next_req(
@@ -1455,14 +1516,16 @@ class JetStreamContext(JetStreamManager):
                     # Not a single processable message has been received so far,
                     # if this timed out then let the error be raised.
                     try:
-                        msg = await self._sub.next_msg(timeout=deadline)
+                        msg = await self._next_msg(deadline, connection_lost)
+                    except FetchDisconnectedError:
+                        raise
                     except asyncio.TimeoutError:
                         if got_any_response:
                             raise FetchTimeoutError
                         raise
                 else:
                     try:
-                        msg = await self._sub.next_msg(timeout=deadline)
+                        msg = await self._next_msg(deadline, connection_lost)
                     except asyncio.TimeoutError:
                         # Ignore any timeout since already got at least a message.
                         break
@@ -1507,7 +1570,7 @@ class JetStreamContext(JetStreamManager):
                     if deadline is not None and deadline < 0:
                         return msgs
 
-                    msg = await self._sub.next_msg(timeout=deadline)
+                    msg = await self._next_msg(deadline, connection_lost)
                     status = JetStreamContext.is_status_msg(msg)
                     if JetStreamContext._is_heartbeat(status):
                         got_any_response = True
@@ -1571,6 +1634,7 @@ class JetStreamContext(JetStreamManager):
     ) -> KeyValue:
         """
         create_key_value takes an api.KeyValueConfig and creates a KV in JetStream.
+        Bucket metadata can be supplied in the config or as a metadata keyword argument.
         """
         if config is None:
             config = api.KeyValueConfig(bucket=params["bucket"])
@@ -1604,6 +1668,7 @@ class JetStreamContext(JetStreamManager):
             deny_delete=True,
             discard=api.DiscardPolicy.NEW,
             duplicate_window=duplicate_window,
+            placement=config.placement,
             max_age=config.ttl,
             max_bytes=config.max_bytes,
             max_consumers=-1,
@@ -1614,6 +1679,7 @@ class JetStreamContext(JetStreamManager):
             storage=config.storage,
             republish=config.republish,
             subject_delete_marker_ttl=subject_delete_marker_ttl,
+            metadata=config.metadata,
         )
         si = await self.add_stream(stream)
         assert stream.name is not None

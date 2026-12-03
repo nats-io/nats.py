@@ -84,16 +84,16 @@ class HeadersTest(SingleServerTestCase):
     async def test_invalid_header_key(self):
         nc = await nats.connect()
 
-        for key in ["foo bar", "foo:bar", "foo\r\nbar", "foo(bar)", "foo/bar", "f\u00f6\u00f6"]:
+        for key in ["foo bar", "foo:bar", "foo\r\nbar", "foo\tbar", "foo\x7f", "f\u00f6\u00f6"]:
             with self.assertRaises(nats.errors.BadHeaderError) as cm:
                 await nc.publish("foo", b"hello world", headers={key: "bar"})
             self.assertEqual(cm.exception.key, key)
             self.assertIn(repr(key), str(cm.exception))
 
-        # Token characters are all accepted.
+        # Any printable ASCII character except the colon is accepted.
         sub = await nc.subscribe("foo")
         await nc.flush()
-        hdrs = {"Nats-Msg-Id": "1", "x_y.z": "2", "!#$%&'*+-^`|~": "3"}
+        hdrs = {"Nats-Msg-Id": "1", "x_y.z": "2", "!#$%&'*+-^`|~": "3", "foo/bar": "4", '(a)<b>[c]{d}"e",;=?@\\': "5"}
         await nc.publish("foo", b"hello world", headers=hdrs)
         msg = await sub.next_msg()
         self.assertEqual(msg.headers, hdrs)

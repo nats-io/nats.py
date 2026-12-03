@@ -354,6 +354,48 @@ class ProcessHeadersTest(unittest.IsolatedAsyncioTestCase):
         hdr = await nc._process_headers(raw)
         self.assertEqual(hdr, {"a": "nospace", "b": "tab", "c": "triple"})
 
+    async def test_whitespace_around_name_is_skipped(self):
+        """No whitespace is allowed in a name, in particular between the
+        name and the colon. Sibling well-formed lines still parse."""
+        nc = NATS()
+        raw = b"NATS/1.0\r\na : x\r\n b: x\r\nc d: x\r\ne\t: x\r\n: x\r\nfoo: bar\r\n\r\n"
+        hdr = await nc._process_headers(raw)
+        self.assertEqual(hdr, {"foo": "bar"})
+
+    async def test_name_is_any_printable_ascii_but_colon(self):
+        nc = NATS()
+        name = "".join(chr(c) for c in range(33, 127) if chr(c) != ":")
+        raw = b"NATS/1.0\r\n" + name.encode() + b": x\r\nFoo: 1\r\nfoo: 2\r\n\r\n"
+        hdr = await nc._process_headers(raw)
+        self.assertEqual(hdr, {name: "x", "Foo": "1", "foo": "2"})
+
+    async def test_bare_newline_in_value_is_skipped(self):
+        nc = NATS()
+        raw = b"NATS/1.0\r\na: x\ny: z\r\nfoo: bar\r\n\r\n"
+        hdr = await nc._process_headers(raw)
+        self.assertEqual(hdr, {"foo": "bar"})
+
+    async def test_invalid_version_reports_error(self):
+        """A block that does not open with NATS/1.0 yields no headers and
+        is reported through the error callback."""
+        for raw in [
+            b"NATS/1.1\r\nfoo: bar\r\n\r\n",
+            b"NATS/1.0x\r\nfoo: bar\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nfoo: bar\r\n\r\n",
+            b"foo: bar\r\n\r\n",
+            b"NATS/1.0",
+        ]:
+            nc = NATS()
+            errs = []
+
+            async def error_cb(e):
+                errs.append(e)
+
+            nc._error_cb = error_cb
+            self.assertIsNone(await nc._process_headers(raw))
+            self.assertEqual(len(errs), 1)
+            self.assertIsInstance(errs[0], nats.errors.BadHeaderError)
+
 
 class ClientTest(SingleServerTestCase):
     @async_test

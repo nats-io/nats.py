@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol, cast, runtime_checkable
 
 from nats.client.protocol.types import ServerInfo
@@ -50,6 +51,10 @@ MIN_MSG_ARGS: Final[int] = 3
 MIN_HMSG_ARGS: Final[int] = 4
 MIN_STATUS_PARTS: Final[int] = 2
 MIN_STATUS_PARTS_WITH_DESC: Final[int] = 3
+HEADER_VERSION: Final[str] = "NATS/1.0"
+
+# Header names are printable ASCII (33 to 126) except the colon (ADR-4).
+_HEADER_NAME_RE = re.compile(r"[!-9;-~]+")
 
 
 class Msg(NamedTuple):
@@ -136,12 +141,12 @@ def parse_headers(data: bytes) -> tuple[dict[str, list[str]], str | None, str | 
     status_code: str | None = None
     status_description: str | None = None
 
-    if not lines[0].startswith("NATS/"):
+    status_line = lines[0]
+    status_parts = status_line.split(" ", 2)
+    if status_parts[0] != HEADER_VERSION:
         msg = "Invalid header format: missing NATS version"
         raise ParseError(msg)
 
-    status_line = lines[0]
-    status_parts = status_line.split(" ", 2)
     if len(status_parts) >= MIN_STATUS_PARTS:
         status_code = status_parts[1]
 
@@ -157,7 +162,14 @@ def parse_headers(data: bytes) -> tuple[dict[str, list[str]], str | None, str | 
             raise ParseError(msg)
 
         key, value = line.split(":", 1)
-        key = key.strip()
+        # Names carry no whitespace, so nothing may sit between the name and
+        # the colon; only the value has optional surrounding whitespace.
+        if not _HEADER_NAME_RE.fullmatch(key):
+            msg = f"Invalid header name: {key!r}"
+            raise ParseError(msg)
+        if "\r" in value or "\n" in value:
+            msg = f"Invalid header value for {key!r}: bare CR or LF"
+            raise ParseError(msg)
         value = value.strip()
 
         if key in headers:

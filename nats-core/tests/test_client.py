@@ -858,7 +858,7 @@ async def test_publish_with_headers(client):
 )
 @pytest.mark.asyncio
 async def test_publish_rejects_invalid_header_key(client, key):
-    """Publish rejects header keys that are not printable ASCII token characters."""
+    """Publish rejects header keys that are not printable ASCII or contain a colon."""
     with pytest.raises(ValueError):
         await client.publish(f"test.headers.{uuid.uuid4()}", b"payload", headers={key: "value"})
 

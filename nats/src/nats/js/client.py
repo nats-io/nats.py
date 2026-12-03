@@ -906,6 +906,7 @@ class JetStreamContext(JetStreamManager):
             config.deliver_subject = new_deliver
             config.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
             config.opt_start_seq = sseq
+            config.opt_start_time = None
             self._ccreq = config
 
             # Handle the creation of new consumer in a background task
@@ -1247,6 +1248,7 @@ class JetStreamContext(JetStreamManager):
             while not queue.empty():
                 try:
                     msg = queue.get_nowait()
+                    queue.task_done()
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:
@@ -1352,6 +1354,7 @@ class JetStreamContext(JetStreamManager):
             while not queue.empty():
                 try:
                     msg = queue.get_nowait()
+                    queue.task_done()
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:

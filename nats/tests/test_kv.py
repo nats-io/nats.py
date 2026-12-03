@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nats.js import api
 from nats.js.kv import KeyValue
 
 
@@ -29,6 +30,7 @@ def make_fake_jetstream(*consumer_infos, delivered=None):
     class FakeJetStream:
         def __init__(self):
             self._timeout = 1
+            self._prefix = api.DEFAULT_PREFIX
             self.callback = None
 
         async def subscribe(self, subject, *, cb, **kwargs):

@@ -605,6 +605,8 @@ class Client:
         self.options["drain_timeout"] = drain_timeout
         self.options["tls_handshake_first"] = tls_handshake_first
         self.options["ws_connection_headers"] = ws_connection_headers
+        if ws_max_frame_size <= 0:
+            raise ValueError("nats: ws_max_frame_size must be greater than zero")
         self.options["ws_compression"] = ws_compression
         self.options["ws_max_frame_size"] = ws_max_frame_size
         self.options["skip_subject_validation"] = skip_subject_validation

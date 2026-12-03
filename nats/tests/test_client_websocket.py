@@ -72,6 +72,13 @@ class WebSocketTransportTest(unittest.TestCase):
         await transport.wait_closed()
 
     @async_test
+    async def test_connect_rejects_non_positive_max_frame_size(self):
+        for size in (0, -1):
+            with self.subTest(size=size):
+                with self.assertRaises(ValueError):
+                    await nats.connect("ws://localhost:8080", ws_max_frame_size=size)
+
+    @async_test
     async def test_writelines_respects_max_frame_size(self):
         if not aiohttp_installed:
             pytest.skip("aiohttp not installed")

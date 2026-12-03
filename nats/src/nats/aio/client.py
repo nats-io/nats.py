@@ -22,7 +22,6 @@ import json
 import logging
 import re
 import ssl
-import string
 import time
 from collections import UserString
 from dataclasses import dataclass, field
@@ -148,9 +147,10 @@ def _validate_queue(queue: str) -> None:
         raise errors.BadSubjectError
 
 
-# Header keys must be printable ASCII without separators (RFC 7230 token
-# characters); anything else, CRLF in particular, is rejected outright.
-_HEADER_KEY_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Header names are printable ASCII (33 to 126) except the colon (ADR-4);
+# anything else, whitespace and CRLF in particular, is rejected outright.
+_HEADER_KEY_RE = re.compile(r"[!-9;-~]+")
+_HEADER_KEY_BYTES_RE = re.compile(rb"[!-9;-~]+")
 
 # Header values are trimmed and CR/LF are replaced by spaces so a value can
 # never terminate the header line or inject further protocol commands.
@@ -1955,20 +1955,15 @@ class Client:
             # forms parse — `email.parser` normalised OWS after the
             # colon, so accepting them here keeps behaviour parity.
             name, sep, value = line.partition(b":")
-            if not sep:
+            # Names are printable ASCII with no whitespace anywhere, so
+            # nothing may sit between the name and the colon either.
+            # Malformed lines are skipped; sibling lines still parse.
+            if not sep or not _HEADER_KEY_BYTES_RE.fullmatch(name):
                 continue
-            try:
-                key = name.strip().decode("ascii")
-            except UnicodeDecodeError:
-                # Malformed name (non-ASCII bytes) — skip rather than emit
-                # a U+FFFD-laced key that's unreachable via normal lookup.
+            # A bare CR or LF cannot be part of a value.
+            if b"\r" in value or b"\n" in value:
                 continue
-            # Header names are tokens; whitespace inside the name is
-            # invalid (RFC 5322 §3.6.8 — same rule the existing
-            # `fast_mail_parser` post-pass enforces).
-            if any(c.isspace() for c in key):
-                continue
-            out[key] = value.strip().decode("utf-8", "replace")
+            out[name.decode("ascii")] = value.strip().decode("utf-8", "replace")
         return out
 
     def _is_control_message(self, data, header: Dict[str, str]) -> Optional[str]:
@@ -1981,6 +1976,15 @@ class Client:
 
     async def _process_headers(self, headers) -> Optional[Dict[str, str]]:
         if not headers:
+            return None
+
+        # The block must open with the version, followed either by the end
+        # of the line or by a space and an inline status.
+        if not headers.startswith(bytes(NATS_HDR_LINE)) or headers[NATS_HDR_LINE_SIZE : NATS_HDR_LINE_SIZE + 1] not in (
+            b" ",
+            b"\r",
+        ):
+            await self._error_cb(errors.BadHeaderError())
             return None
 
         hdr: Optional[Dict[str, str]] = None
@@ -2047,7 +2051,7 @@ class Client:
             if parse_email:
                 to_delete = []
                 for k in hdr.keys():
-                    if any(c in k for c in string.whitespace):
+                    if not _HEADER_KEY_RE.fullmatch(k):
                         to_delete.append(k)
                 for k in to_delete:
                     del hdr[k]

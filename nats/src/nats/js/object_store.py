@@ -199,7 +199,14 @@ class ObjectStore:
             return result
 
         chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(bucket=self._name, obj=info.nuid)
-        sub = await self._js.subscribe(subject=chunk_subj, ordered_consumer=True)
+        # Bind to the backing stream by name: a mirrored bucket's stream binds
+        # no subjects, so looking the stream up by subject would fail with
+        # NotFoundError (see #505).
+        sub = await self._js.subscribe(
+            subject=chunk_subj,
+            stream=self._stream,
+            ordered_consumer=True,
+        )
 
         h = sha256()
 
@@ -212,11 +219,15 @@ class ObjectStore:
             else:
                 executor_fn = writeinto.write
 
+        # Collect the chunks and join them once at the end: appending to a
+        # bytes object copies everything received so far on every chunk,
+        # which made get() quadratic in the object size.
+        chunks = []
         async for msg in sub._message_iterator:
             if executor:
                 await executor(None, executor_fn, msg.data)
             else:
-                result.data += msg.data
+                chunks.append(msg.data)
             h.update(msg.data)
 
             # Check if we are done.
@@ -230,6 +241,8 @@ class ObjectStore:
                 if not sha == rsha:
                     raise DigestMismatchError
 
+        if chunks:
+            result.data = b"".join(chunks)
         return result
 
     async def put(
@@ -497,6 +510,7 @@ class ObjectStore:
 
         watcher._sub = await self._js.subscribe(
             all_meta,
+            stream=self._stream,
             cb=watch_updates,
             ordered_consumer=True,
             deliver_policy=deliver_policy,

@@ -39,6 +39,7 @@ from urllib.parse import urlparse
 
 from nats.client.connection import Connection, establish_connection
 from nats.client.errors import (
+    BadHeadersError,
     MaxPayloadError,
     NoRespondersError,
     SecureConnectionRequiredError,
@@ -546,9 +547,21 @@ class Client(AbstractAsyncContextManager["Client"]):
                             if logger.isEnabledFor(logging.DEBUG):
                                 logger.debug("<<- MSG %s %s %s %s", subject, sid, reply if reply else "", len(payload))
                             await self._handle_msg(subject, sid, reply, payload)
-                        case ("HMSG", subject, sid, reply, headers, payload, status_code, status_description):
+                        case (
+                            "HMSG",
+                            subject,
+                            sid,
+                            reply,
+                            headers,
+                            payload,
+                            status_code,
+                            status_description,
+                            header_error,
+                        ):
                             if logger.isEnabledFor(logging.DEBUG):
                                 logger.debug("<<- HMSG %s %s %s %s %s", subject, sid, reply, len(headers), len(payload))
+                            if header_error is not None:
+                                self._report_bad_headers(subject, header_error)
                             await self._handle_hmsg(
                                 subject, sid, reply, headers, payload, status_code, status_description
                             )
@@ -713,6 +726,16 @@ class Client(AbstractAsyncContextManager["Client"]):
                     and subscription._delivered + subscription._dropped_messages >= subscription._max_messages
                 ):
                     subscription._close_local(immediate=False)
+
+    def _report_bad_headers(self, subject: str, reason: str) -> None:
+        """Report a malformed header block; the message is delivered without headers."""
+        logger.warning("Bad headers on subject %s: %s", subject, reason)
+        error = BadHeadersError(subject, reason)
+        for callback in self._error_callbacks:
+            try:
+                callback(error)
+            except Exception:
+                logger.exception("Error in error callback")
 
     async def _handle_hmsg(
         self,
@@ -2094,4 +2117,5 @@ __all__ = [
     "NoRespondersError",
     "MaxPayloadError",
     "SecureConnectionRequiredError",
+    "BadHeadersError",
 ]

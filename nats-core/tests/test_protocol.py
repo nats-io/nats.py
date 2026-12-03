@@ -86,6 +86,7 @@ async def test_parse_hmsg():
     assert msg.reply == "reply.to"
     assert msg.payload == b"hello"
     assert msg.headers == {}
+    assert msg.header_error is None
 
     # Test invalid sizes
     reader = asyncio.StreamReader()
@@ -106,6 +107,35 @@ async def test_parse_hmsg():
     reader = asyncio.StreamReader()
     with pytest.raises(ParseError, match="Invalid HMSG: not enough arguments"):
         await parse_hmsg(reader, [b"foo.bar", b"1", b"10"])
+
+
+@pytest.mark.asyncio
+async def test_parse_hmsg_malformed_headers_keeps_stream_in_step():
+    """A malformed header block yields the message without headers and leaves
+    the reader positioned at the next protocol line."""
+    reader = asyncio.StreamReader()
+    header_data = b"NATS/1.0\r\nno colon here\r\n\r\n"
+    payload = b"hello"
+    reader.feed_data(header_data + payload + b"\r\nPING\r\n")
+    reader.feed_eof()
+
+    header_size = len(header_data)
+    total_size = header_size + len(payload)
+    msg = await parse_hmsg(reader, [b"foo.bar", b"1", str(header_size).encode(), str(total_size).encode()])
+    assert msg.payload == b"hello"
+    assert msg.headers == {}
+    assert msg.status_code is None
+    assert msg.header_error is not None
+    assert "missing ':'" in msg.header_error
+    assert await reader.readline() == b"PING\r\n"
+
+
+@pytest.mark.asyncio
+async def test_parse_hmsg_header_size_exceeds_total_size():
+    """Sizes that cannot frame a message are a protocol error."""
+    reader = asyncio.StreamReader()
+    with pytest.raises(ParseError, match="exceeds total size"):
+        await parse_hmsg(reader, [b"foo.bar", b"1", b"20", b"10"])
 
 
 def test_parse_headers():

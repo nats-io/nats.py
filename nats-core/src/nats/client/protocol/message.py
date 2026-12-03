@@ -73,6 +73,8 @@ class HMsg(NamedTuple):
     payload: bytes
     status_code: str | None
     status_description: str | None
+    header_error: str | None = None
+    """Why the header block could not be parsed; ``headers`` is then empty."""
 
 
 class Info(NamedTuple):
@@ -216,6 +218,10 @@ async def parse_hmsg(reader: Reader, args: list[bytes]) -> HMsg:
         reader: Reader protocol implementation
         args: Message arguments
 
+    A malformed header block does not fail the parse: the server relays header
+    blocks as opaque bytes, so the framing is still intact. The message is
+    returned without headers and with ``header_error`` set.
+
     Returns:
         Parsed HMSG message
 
@@ -246,19 +252,32 @@ async def parse_hmsg(reader: Reader, args: list[bytes]) -> HMsg:
         msg = f"Total message too large: {total_size} bytes (max {MAX_PAYLOAD_SIZE})"
         raise ParseError(msg)
 
+    if header_size > total_size:
+        msg = f"Header size {header_size} exceeds total size {total_size}"
+        raise ParseError(msg)
+
     header_bytes = await reader.readexactly(header_size)
 
-    headers, status_code, status_description = parse_headers(header_bytes)
-
+    # Consume the payload before looking at the headers so the stream stays
+    # in step with the server whatever the header block contains.
     payload_size = total_size - header_size
     payload_with_crlf = await reader.readexactly(payload_size + 2)
     payload = payload_with_crlf[:payload_size]
+
+    headers: dict[str, list[str]] = {}
+    status_code: str | None = None
+    status_description: str | None = None
+    header_error: str | None = None
+    try:
+        headers, status_code, status_description = parse_headers(header_bytes)
+    except ParseError as e:
+        header_error = str(e)
 
     subject = subject_bytes.decode()
     sid = sid_bytes.decode()
     reply = reply_bytes.decode() if reply_bytes is not None else None
 
-    return HMsg("HMSG", subject, sid, reply, headers, payload, status_code, status_description)
+    return HMsg("HMSG", subject, sid, reply, headers, payload, status_code, status_description, header_error)
 
 
 async def parse_info(args: list[bytes]) -> Info:

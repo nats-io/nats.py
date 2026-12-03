@@ -5,11 +5,13 @@ import os
 import sys
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 import nkeys
 import pytest
 from nacl.signing import SigningKey
 from nats.client import (
+    BadHeadersError,
     ClientStatistics,
     ClientStatus,
     MaxPayloadError,
@@ -846,6 +848,57 @@ async def test_publish_with_headers(client):
     assert message.headers is not None
     assert message.headers.get("key1") == "value1"
     assert message.headers.get_all("key2") == ["value2", "value3"]
+
+
+@pytest.mark.asyncio
+async def test_malformed_headers_do_not_drop_the_connection(server, client):
+    """A peer can publish any bytes as a header block. The message is delivered
+    without headers, the error is reported, and the connection stays up."""
+    test_subject = f"test.headers.{uuid.uuid4()}"
+
+    errors = []
+    disconnects = []
+    client.add_error_callback(errors.append)
+    client.add_disconnected_callback(lambda: disconnects.append(True))
+
+    subscription = await client.subscribe(test_subject)
+    await client.flush()
+
+    url = urlparse(server.client_url)
+    reader, writer = await asyncio.open_connection(url.hostname, url.port)
+    try:
+        await reader.readline()
+        header_data = b"NATS/1.0\r\nno colon here\r\n\r\n"
+        payload = b"payload"
+        writer.write(
+            b'CONNECT {"verbose":false,"headers":true}\r\n'
+            + b"HPUB %b %d %d\r\n" % (test_subject.encode(), len(header_data), len(header_data) + len(payload))
+            + header_data
+            + payload
+            + b"\r\n"
+        )
+        await writer.drain()
+
+        message = await subscription.next(timeout=1.0)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+    assert message.data == b"payload"
+    assert message.headers is None
+    assert message.status is None
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], BadHeadersError)
+    assert errors[0].subject == test_subject
+
+    # The connection is still usable and was never dropped.
+    await client.publish(test_subject, b"next", headers={"foo": "bar"})
+    message = await subscription.next(timeout=1.0)
+    assert message.data == b"next"
+    assert message.headers is not None
+    assert message.headers.get("foo") == "bar"
+    assert disconnects == []
 
 
 @pytest.mark.parametrize(

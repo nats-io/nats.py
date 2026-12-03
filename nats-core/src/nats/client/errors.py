@@ -88,6 +88,30 @@ class NoRespondersError(StatusError):
         super().__init__(status, description, subject)
 
 
+class BadHeadersError(Exception):
+    """Error reported when a received message carries a malformed header block.
+
+    The server relays header blocks without inspecting them, so a malformed
+    one says nothing about the health of the connection. The message is still
+    delivered, without headers, and this error is passed to the error
+    callbacks.
+    """
+
+    subject: str
+    reason: str
+
+    def __init__(self, subject: str, reason: str) -> None:
+        """Initialize BadHeadersError.
+
+        Args:
+            subject: The subject the message was received on
+            reason: Why the header block could not be parsed
+        """
+        self.subject = subject
+        self.reason = reason
+        super().__init__(f"Bad headers on subject '{subject}': {reason}")
+
+
 class SlowConsumerError(Exception):
     """Error raised when a subscription cannot keep up with message flow.
 

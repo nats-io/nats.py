@@ -32,6 +32,8 @@ KV_OP = "KV-Operation"
 KV_DEL = "DEL"
 KV_PURGE = "PURGE"
 MSG_ROLLUP_SUBJECT = "sub"
+# Introduced in nats-server 2.11: server-placed markers use this header instead of KV-Operation.
+KV_MARKER_REASON = "Nats-Marker-Reason"
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,12 @@ def _is_key_valid(key: str) -> bool:
     if len(key) == 0 or key[0] == "." or key[-1] == ".":
         return False
     return bool(VALID_KEY_RE.match(key))
+
+
+class StopIterSentinel:
+    """A sentinel class used to indicate that iteration should stop."""
+
+    pass
 
 
 class KeyValue:
@@ -119,6 +127,14 @@ class KeyValue:
                 return None
             return self.stream_info.config.max_age
 
+        @property
+        def marker_ttl(self) -> Optional[float]:
+            """
+            marker_ttl returns the subject delete marker TTL in seconds,
+            or None if not set.
+            """
+            return self.stream_info.config.subject_delete_marker_ttl
+
     def __init__(
         self,
         name: str,
@@ -132,6 +148,14 @@ class KeyValue:
         self._pre = pre
         self._js = js
         self._direct = direct
+
+        # KV mutations publish through the JetStream API prefix when the
+        # context targets a non-default domain (nats.go useJSPfx behavior):
+        # "$JS.<domain>.API.$KV.<bucket>.<key>". Reads and watchers keep the
+        # local data subject since stream subjects are not prefixed.
+        self._mutation_pre = pre
+        if js._prefix != api.DEFAULT_PREFIX:
+            self._mutation_pre = f"{js._prefix}.{pre}"
 
     async def get(self, key: str, revision: Optional[int] = None, validate_keys: bool = True) -> Entry:
         """
@@ -193,23 +217,34 @@ class KeyValue:
         """
         put will place the new value for the key into the store
         and return the revision number.
+
+        Note: This method does not support TTL. Use create() if you need TTL support.
+
+        :param key: The key to put
+        :param value: The value to store
+        :param validate_keys: Whether to validate the key format
         """
         if validate_keys and not _is_key_valid(key):
             raise nats.js.errors.InvalidKeyError(key)
 
-        pa = await self._js.publish(f"{self._pre}{key}", value)
+        pa = await self._js.publish(f"{self._mutation_pre}{key}", value)
         return pa.seq
 
-    async def create(self, key: str, value: bytes, validate_keys: bool = True) -> int:
+    async def create(self, key: str, value: bytes, validate_keys: bool = True, msg_ttl: Optional[float] = None) -> int:
         """
         create will add the key/value pair iff it does not exist.
+
+        :param key: The key to create
+        :param value: The value to store
+        :param validate_keys: Whether to validate the key format
+        :param msg_ttl: Optional TTL (time-to-live) in seconds for this specific message
         """
         if validate_keys and not _is_key_valid(key):
             raise nats.js.errors.InvalidKeyError(key)
 
         pa = None
         try:
-            pa = await self.update(key, value, last=0, validate_keys=validate_keys)
+            pa = await self._update(key, value, last=0, validate_keys=validate_keys, msg_ttl=msg_ttl)
         except nats.js.errors.KeyWrongLastSequenceError as err:
             # In case of attempting to recreate an already deleted key,
             # the client would get a KeyWrongLastSequenceError.  When this happens,
@@ -229,14 +264,32 @@ class KeyValue:
                 # to recreate using the last revision.
                 raise err
             except nats.js.errors.KeyDeletedError as err:
-                pa = await self.update(key, value, last=err.entry.revision, validate_keys=validate_keys)
+                pa = await self._update(
+                    key, value, last=err.entry.revision, validate_keys=validate_keys, msg_ttl=msg_ttl
+                )
 
         return pa
 
-    async def update(self, key: str, value: bytes, last: Optional[int] = None, validate_keys: bool = True) -> int:
+    async def update(
+        self,
+        key: str,
+        value: bytes,
+        last: Optional[int] = None,
+        validate_keys: bool = True,
+    ) -> int:
         """
         update will update the value if the latest revision matches.
         """
+        return await self._update(key, value, last=last, validate_keys=validate_keys)
+
+    async def _update(
+        self,
+        key: str,
+        value: bytes,
+        last: Optional[int] = None,
+        validate_keys: bool = True,
+        msg_ttl: Optional[float] = None,
+    ) -> int:
         if validate_keys and not _is_key_valid(key):
             raise nats.js.errors.InvalidKeyError(key)
 
@@ -247,19 +300,41 @@ class KeyValue:
 
         pa = None
         try:
-            pa = await self._js.publish(f"{self._pre}{key}", value, headers=hdrs)
+            pa = await self._js.publish(f"{self._mutation_pre}{key}", value, headers=hdrs, msg_ttl=msg_ttl)
         except nats.js.errors.APIError as err:
             # Check for a BadRequest::KeyWrongLastSequenceError error code.
-            if err.err_code == 10071:
+            # 10071: JSStreamWrongLastSequenceErrF
+            # 10164: JSStreamWrongLastSequenceConstantErr
+            if err.err_code in (10071, 10164):
                 raise nats.js.errors.KeyWrongLastSequenceError(description=err.description)
             else:
                 raise err
         return pa.seq
 
-    async def delete(self, key: str, last: Optional[int] = None, validate_keys: bool = True) -> bool:
+    async def delete(
+        self,
+        key: str,
+        last: Optional[int] = None,
+        validate_keys: bool = True,
+        msg_ttl: Optional[float] = None,
+    ) -> bool:
         """
         delete will place a delete marker and remove all previous revisions.
+
+        :param key: The key to delete
+        :param last: Expected last revision number (for optimistic concurrency)
+        :param validate_keys: Whether to validate the key format
+        :param msg_ttl: Deprecated and ignored. TTL on a delete marker has no
+            meaningful semantics in NATS KV; use ``create()`` or ``purge()``.
         """
+        if msg_ttl is not None:
+            import warnings
+
+            warnings.warn(
+                "msg_ttl on delete() is deprecated and ignored; use create() or purge() for TTL",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if validate_keys and not _is_key_valid(key):
             raise nats.js.errors.InvalidKeyError(key)
 
@@ -269,17 +344,27 @@ class KeyValue:
         if last and last > 0:
             hdrs[api.Header.EXPECTED_LAST_SUBJECT_SEQUENCE] = str(last)
 
-        await self._js.publish(f"{self._pre}{key}", headers=hdrs)
+        try:
+            await self._js.publish(f"{self._mutation_pre}{key}", headers=hdrs)
+        except nats.js.errors.APIError as err:
+            # Same wrong last sequence error codes as in update().
+            if err.err_code in (10071, 10164):
+                raise nats.js.errors.KeyWrongLastSequenceError(description=err.description)
+            else:
+                raise err
         return True
 
-    async def purge(self, key: str) -> bool:
+    async def purge(self, key: str, msg_ttl: Optional[float] = None) -> bool:
         """
         purge will remove the key and all revisions.
+
+        :param key: The key to purge
+        :param msg_ttl: Optional TTL (time-to-live) in seconds for the purge marker
         """
         hdrs = {}
         hdrs[KV_OP] = KV_PURGE
         hdrs[api.Header.ROLLUP] = MSG_ROLLUP_SUBJECT
-        await self._js.publish(f"{self._pre}{key}", headers=hdrs)
+        await self._js.publish(f"{self._mutation_pre}{key}", headers=hdrs, msg_ttl=msg_ttl)
         return True
 
     async def purge_deletes(self, olderthan: int = 30 * 60) -> bool:
@@ -291,6 +376,9 @@ class KeyValue:
         watcher = await self.watchall()
         delete_markers = []
         async for update in watcher:
+            if update is None:
+                break
+
             if update.operation == KV_DEL or update.operation == KV_PURGE:
                 delete_markers.append(update)
 
@@ -311,9 +399,11 @@ class KeyValue:
         return KeyValue.BucketStatus(stream_info=info, bucket=self._name)
 
     class KeyWatcher:
+        STOP_ITER = StopIterSentinel()
+
         def __init__(self, js):
             self._js = js
-            self._updates: asyncio.Queue[KeyValue.Entry | None] = asyncio.Queue(maxsize=256)
+            self._updates: asyncio.Queue[KeyValue.Entry | None | StopIterSentinel] = asyncio.Queue(maxsize=256)
             self._sub = None
             self._pending: Optional[int] = None
 
@@ -326,6 +416,15 @@ class KeyValue:
             stop will stop this watcher.
             """
             await self._sub.unsubscribe()
+            while True:
+                try:
+                    self._updates.put_nowait(KeyValue.KeyWatcher.STOP_ITER)
+                    return
+                except asyncio.QueueFull:
+                    try:
+                        self._updates.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
 
         async def updates(self, timeout=5.0):
             """
@@ -340,10 +439,10 @@ class KeyValue:
             return self
 
         async def __anext__(self):
-            entry = await self._updates.get()
-            if not entry:
-                raise StopAsyncIteration
-            else:
+            while True:
+                entry = await self._updates.get()
+                if isinstance(entry, StopIterSentinel):
+                    raise StopAsyncIteration
                 return entry
 
     async def watchall(self, **kwargs) -> KeyWatcher:
@@ -352,180 +451,10 @@ class KeyValue:
         """
         return await self.watch(">", **kwargs)
 
-    async def watch_filtered(
-        self,
-        keys: List[str],
-        headers_only=False,
-        include_history=False,
-        ignore_deletes=False,
-        meta_only=False,
-        inactive_threshold=None,
-    ) -> KeyWatcher:
-        """
-        watch_filtered will fire updates when keys matching any of the provided
-        key patterns are updated. This is the foundational watch method that
-        supports multiple filter subjects for server-side filtering.
-
-        :param keys: List of key patterns to watch (e.g., ["user.*", "admin.*"])
-        :param headers_only: Only retrieve headers
-        :param include_history: Include historical values
-        :param ignore_deletes: Ignore delete markers
-        :param meta_only: Only retrieve metadata
-        :param inactive_threshold: Inactivity threshold in seconds
-        """
-        if not keys:
-            raise ValueError("at least one key pattern is required")
-
-        # Convert key patterns to full subjects with KV prefix
-        filter_subjects = [f"{self._pre}{key}" for key in keys]
-
-        # Create consumer config with filter_subjects
-        # Always use filter_subjects (modern API) which supports multiple filters
-        # Single filter is just a list with one element
-        config = api.ConsumerConfig()
-        config.filter_subjects = filter_subjects
-
-        watcher = KeyValue.KeyWatcher(self)
-        init_setup: asyncio.Future[bool] = asyncio.Future()
-
-        async def watch_updates(msg):
-            if not init_setup.done():
-                await asyncio.wait_for(init_setup, timeout=self._js._timeout)
-
-            meta = msg.metadata
-            op = None
-            if msg.header and KV_OP in msg.header:
-                op = msg.header.get(KV_OP)
-
-                # keys() uses this
-                if ignore_deletes:
-                    if op == KV_PURGE or op == KV_DEL:
-                        if meta.num_pending == 0 and not watcher._init_done:
-                            await watcher._updates.put(None)
-                            watcher._init_done = True
-                        return
-
-            entry = KeyValue.Entry(
-                bucket=self._name,
-                key=msg.subject[len(self._pre) :],
-                value=msg.data,
-                revision=meta.sequence.stream,
-                delta=meta.num_pending,
-                created=meta.timestamp,
-                operation=op,
-            )
-            await watcher._updates.put(entry)
-
-            # When there are no more updates send an empty marker
-            # to signal that it is done, this will unblock iterators
-            if meta.num_pending == 0 and (not watcher._init_done):
-                await watcher._updates.put(None)
-                watcher._init_done = True
-
-        deliver_policy = None
-        if not include_history:
-            deliver_policy = api.DeliverPolicy.LAST_PER_SUBJECT
-
-        # Cleanup watchers after 5 minutes of inactivity by default.
-        if not inactive_threshold:
-            inactive_threshold = 5 * 60
-
-        config.headers_only = meta_only
-        config.deliver_policy = deliver_policy
-        config.inactive_threshold = inactive_threshold
-
-        # Use wildcard subject since filtering is done via filter_subjects in config
-        subject = f"{self._pre}>"
-
-        watcher._sub = await self._js.subscribe(
-            subject,
-            cb=watch_updates,
-            ordered_consumer=True,
-            config=config,
-        )
-        await asyncio.sleep(0)
-
-        # Check from consumer info what is the number of messages
-        # awaiting to be consumed to send the initial signal marker.
-        try:
-            cinfo = await watcher._sub.consumer_info()
-            watcher._pending = cinfo.num_pending
-
-            # If no delivered and/or pending messages, then signal
-            # that this is the start.
-            # The consumer subscription will start receiving messages
-            # so need to check those that have already made it.
-            received = watcher._sub.delivered
-            init_setup.set_result(True)
-            if cinfo.num_pending == 0 and received == 0:
-                await watcher._updates.put(None)
-                watcher._init_done = True
-        except Exception as err:
-            init_setup.cancel()
-            await watcher._sub.unsubscribe()
-            raise err
-
-        return watcher
-
-    async def list_keys(self, filters: Optional[List[str]] = None) -> List[str]:
-        """
-        Returns a list of keys from a KeyValue store using server-side filtering
-        with NATS subject patterns for optimal performance.
-
-        This is the recommended method for retrieving filtered keys as it uses
-        server-side filtering to reduce network traffic and load on the server.
-
-        :param filters: Optional list of NATS subject patterns to filter keys
-                       (e.g., ["user.*", "admin.*", "config.>"])
-                       If not provided, returns all keys.
-        :return: List of matching keys
-
-        Example:
-            # Get all keys
-            all_keys = await kv.list_keys()
-
-            # Get keys matching patterns with wildcards
-            user_keys = await kv.list_keys(filters=["user.*", "admin.*"])
-        """
-        if filters:
-            watcher = await self.watch_filtered(
-                keys=filters,
-                ignore_deletes=True,
-                meta_only=True,
-            )
-        else:
-            watcher = await self.watchall(
-                ignore_deletes=True,
-                meta_only=True,
-            )
-
-        keys = []
-
-        async for key in watcher:
-            # None entry is used to signal that there is no more info.
-            if not key:
-                break
-            keys.append(key.key)
-
-        await watcher.stop()
-
-        if not keys:
-            raise nats.js.errors.NoKeysError
-
-        return keys
-
-    async def keys(self, filters: Optional[List[str]] = None, **kwargs) -> List[str]:
+    async def keys(self, filters: List[str] = None, **kwargs) -> List[str]:
         """
         Returns a list of the keys from a KeyValue store.
-        Optionally filters the keys based on the provided filter list using
-        client-side substring matching.
-
-        .. deprecated:: 2.12.0
-           Use :meth:`list_keys` instead for better performance with server-side
-           filtering using NATS subject patterns.
-
-        :param filters: Optional list of substrings to filter keys (client-side)
-        :return: List of matching keys
+        Optionally filters the keys based on the provided filter list.
         """
         watcher = await self.watchall(
             ignore_deletes=True,
@@ -533,12 +462,22 @@ class KeyValue:
         )
         keys = []
 
+        # Check consumer info and make sure filters are applied correctly
+        try:
+            consumer_info = await watcher._sub.consumer_info()
+            if consumer_info and filters:
+                # If NATS server < 2.10, filters might be ignored.
+                if consumer_info.config.filter_subject != ">":
+                    logger.warning("Server may ignore filters if version is < 2.10.")
+        except Exception as e:
+            raise e
+
         async for key in watcher:
             # None entry is used to signal that there is no more info.
             if not key:
                 break
 
-            # Apply filters if any were provided (client-side substring matching)
+            # Apply filters if any were provided
             if filters:
                 if any(f in key.key for f in filters):
                     keys.append(key.key)
@@ -574,6 +513,36 @@ class KeyValue:
 
         return entries
 
+    async def list_keys(self, filters: Optional[List[str]] = None) -> List[str]:
+        """
+        Returns a list of the keys from a KeyValue store, filtered by the server.
+
+        Unlike `keys`, which matches substrings on the client after receiving
+        every key, `filters` here are subject patterns such as ``user.*`` or
+        ``config.>`` that the server applies, so only matching keys are sent.
+
+        :param filters: Key patterns to match. All keys are returned when omitted.
+        """
+        if filters:
+            watcher = await self.watch_filtered(filters, ignore_deletes=True, meta_only=True)
+        else:
+            watcher = await self.watchall(ignore_deletes=True, meta_only=True)
+
+        keys = []
+        try:
+            async for entry in watcher:
+                # None entry is used to signal that there is no more info.
+                if not entry:
+                    break
+                keys.append(entry.key)
+        finally:
+            await watcher.stop()
+
+        if not keys:
+            raise nats.js.errors.NoKeysError
+
+        return keys
+
     async def watch(
         self,
         keys,
@@ -588,14 +557,131 @@ class KeyValue:
         pattern is updated.
         The first update after starting the watch is None in case
         there are no pending updates.
-
-        This method delegates to watch_filtered for consistency with the Go client.
         """
         return await self.watch_filtered(
-            keys=[keys],
+            [keys],
             headers_only=headers_only,
             include_history=include_history,
             ignore_deletes=ignore_deletes,
             meta_only=meta_only,
             inactive_threshold=inactive_threshold,
         )
+
+    async def watch_filtered(
+        self,
+        keys: List[str],
+        headers_only=False,
+        include_history=False,
+        ignore_deletes=False,
+        meta_only=False,
+        inactive_threshold=None,
+    ) -> KeyWatcher:
+        """
+        watch_filtered is like watch, but matches keys against any of
+        several patterns. The server does the filtering.
+
+        Watching more than one pattern requires nats-server 2.10 or later.
+        """
+        if not keys:
+            raise ValueError("nats: at least one key pattern is required")
+
+        config = None
+        if len(keys) == 1:
+            subject = f"{self._pre}{keys[0]}"
+        else:
+            # The consumer filters on the patterns; the subject only names the bucket.
+            subject = f"{self._pre}>"
+            config = api.ConsumerConfig(filter_subjects=[f"{self._pre}{key}" for key in keys])
+        watcher = KeyValue.KeyWatcher(self)
+        init_setup: asyncio.Future[bool] = asyncio.Future()
+
+        async def watch_updates(msg):
+            if not init_setup.done():
+                await asyncio.wait_for(init_setup, timeout=self._js._timeout)
+
+            meta = msg.metadata
+            op = None
+            if msg.header and KV_OP in msg.header:
+                op = msg.header.get(KV_OP)
+            elif msg.header and KV_MARKER_REASON in msg.header:
+                # nats-server 2.11+: server-placed TTL/age expiry markers use
+                # Nats-Marker-Reason instead of KV-Operation.
+                reason = msg.header.get(KV_MARKER_REASON)
+                if reason in ("MaxAge", "Purge"):
+                    op = KV_PURGE
+                elif reason == "Remove":
+                    op = KV_DEL
+                else:
+                    # Unknown future reason — skip silently rather than emitting
+                    # an entry with operation=None that callers can't distinguish
+                    # from a regular value update.
+                    if meta.num_pending == 0 and not watcher._init_done:
+                        await watcher._updates.put(None)
+                        watcher._init_done = True
+                    return
+
+            # keys() uses this
+            if ignore_deletes and op in (KV_PURGE, KV_DEL):
+                if meta.num_pending == 0 and not watcher._init_done:
+                    await watcher._updates.put(None)
+                    watcher._init_done = True
+                return
+
+            entry = KeyValue.Entry(
+                bucket=self._name,
+                key=msg.subject[len(self._pre) :],
+                value=msg.data,
+                revision=meta.sequence.stream,
+                delta=meta.num_pending,
+                created=meta.timestamp,
+                operation=op,
+            )
+            await watcher._updates.put(entry)
+
+            # When there are no more updates send an empty marker
+            # to signal that it is done, this will unblock iterators
+            if meta.num_pending == 0 and (not watcher._init_done):
+                await watcher._updates.put(None)
+                watcher._init_done = True
+
+        deliver_policy = None
+        if not include_history:
+            deliver_policy = api.DeliverPolicy.LAST_PER_SUBJECT
+
+        # Cleanup watchers after 5 minutes of inactivity by default.
+        if not inactive_threshold:
+            inactive_threshold = 5 * 60
+
+        watcher._sub = await self._js.subscribe(
+            subject,
+            stream=self._stream,
+            cb=watch_updates,
+            ordered_consumer=True,
+            config=config,
+            deliver_policy=deliver_policy,
+            headers_only=meta_only,
+            inactive_threshold=inactive_threshold,
+        )
+        await asyncio.sleep(0)
+
+        # Check from consumer info what is the number of messages
+        # awaiting to be consumed to send the initial signal marker.
+        try:
+            cinfo = await watcher._sub.consumer_info()
+            watcher._pending = cinfo.num_pending
+
+            # If no delivered and/or pending messages, then signal
+            # that this is the start.
+            # The consumer subscription will start receiving messages
+            # so need to check those that have already made it.
+            received = watcher._sub.delivered
+            init_setup.set_result(True)
+            if cinfo.num_pending == 0 and received == 0:
+                await watcher._updates.put(None)
+                watcher._init_done = True
+        except Exception as err:
+            init_setup.cancel()
+            await watcher._sub.unsubscribe()
+            raise err
+
+        return watcher

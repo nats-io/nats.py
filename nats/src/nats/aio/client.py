@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import ipaddress
 import json
 import logging
@@ -24,8 +25,7 @@ import ssl
 import string
 import time
 from collections import UserString
-from dataclasses import dataclass
-from email.parser import BytesParser
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from random import shuffle
@@ -43,6 +43,7 @@ from nats import errors
 from nats.nuid import NUID
 from nats.protocol import command as prot_command
 from nats.protocol.parser import (
+    AUTHENTICATION_EXPIRED,
     AUTHORIZATION_VIOLATION,
     PERMISSIONS_ERR,
     PONG,
@@ -105,10 +106,65 @@ NO_RESPONDERS_STATUS = "503"
 CTRL_STATUS = "100"
 STATUS_MSG_LEN = 3  # e.g. 20x, 40x, 50x
 
+_SUBJECT_INVALID_RE = re.compile(r"[ \t\r\n]")
+
+
+def _validate_subject(subject: str, *, strict: bool = False) -> None:
+    """Validate a NATS subject, raising BadSubjectError if it is malformed.
+
+    Always rejects empty subjects and whitespace or CRLF. CRLF in particular
+    would allow a caller to inject arbitrary protocol commands.
+
+    With ``strict=True`` (the subscribe path), also rejects empty tokens and
+    misplaced wildcards. The publish path leaves token shape to the server.
+    """
+    if not subject:
+        raise errors.BadSubjectError
+    if _SUBJECT_INVALID_RE.search(subject):
+        raise errors.BadSubjectError
+    if not strict:
+        return
+    tokens = subject.split(".")
+    last = len(tokens) - 1
+    for index, token in enumerate(tokens):
+        if not token:
+            raise errors.BadSubjectError
+        if token == ">":
+            if index != last:
+                raise errors.BadSubjectError
+        elif ">" in token:
+            raise errors.BadSubjectError
+        elif "*" in token and token != "*":
+            raise errors.BadSubjectError
+
+
+def _validate_queue(queue: str) -> None:
+    """Validate a queue group name, raising BadSubjectError if it is malformed.
+
+    An empty queue is treated as unset. Only whitespace and CRLF are rejected;
+    wildcards and dots are valid tokens on the wire.
+    """
+    if queue and _SUBJECT_INVALID_RE.search(queue):
+        raise errors.BadSubjectError
+
+
+# Header keys must be printable ASCII without separators (RFC 7230 token
+# characters); anything else, CRLF in particular, is rejected outright.
+_HEADER_KEY_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+# Header values are trimmed and CR/LF are replaced by spaces so a value can
+# never terminate the header line or inject further protocol commands.
+_HEADER_VALUE_NEWLINES = str.maketrans({"\r": " ", "\n": " "})
+
 Callback = Callable[[], Awaitable[None]]
 ErrorCallback = Callable[[Exception], Awaitable[None]]
 JWTCallback = Callable[[], Union[bytearray, bytes]]
 SignatureCallback = Callable[[str], bytes]
+TokenCallback = Callable[[], str]
+# Called synchronously on the event loop during connect and reconnect,
+# so it must not block (e.g. return a cached or pre-fetched value rather
+# than fetching credentials over the network).
+CredentialCallback = Callable[[], str]
 
 
 class RawCredentials(UserString):
@@ -116,6 +172,16 @@ class RawCredentials(UserString):
 
 
 Credentials = Union[str, Tuple[str, str], RawCredentials, Path]
+
+
+@dataclass
+class Server:
+    """
+    Server represents a NATS server in the connection pool.
+    """
+
+    uri: ParseResult
+    reconnects: int = 0
 
 
 @dataclass
@@ -131,6 +197,14 @@ class Srv:
     discovered: bool = False
     tls_name: Optional[str] = None
     server_version: Optional[str] = None
+    url_credentials: Optional[Tuple[str, Optional[str]]] = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.uri.username is not None:
+            self.url_credentials = (self.uri.username, self.uri.password)
+
+
+ReconnectToServerHandler = Callable[[List[Server], Dict[str, Any]], Tuple[Optional[Server], float]]
 
 
 class ServerVersion:
@@ -244,6 +318,15 @@ class Client:
     def __repr__(self) -> str:
         return f"<nats client v{__version__}>"
 
+    async def _run_callback(self, cb: Callable[..., Awaitable[None]], *args: Any, name: str) -> None:
+        try:
+            await cb(*args)
+        except Exception:
+            _logger.exception("nats: error in %s callback", name)
+
+    async def _run_error_callback(self, error: Exception) -> None:
+        await self._run_callback(self._error_cb, error, name="error")
+
     def __init__(self) -> None:
         self._current_server: Optional[Srv] = None
         self._server_info: Dict[str, Any] = {}
@@ -254,6 +337,8 @@ class Client:
         self._pongs_received: int = 0
         self._pongs: List[asyncio.Future] = []
         self._transport: Optional[Transport] = None
+        self._tls_required: bool = False
+        self._transport_encrypted: bool = False
         self._err: Optional[Exception] = None
 
         # callbacks
@@ -262,13 +347,19 @@ class Client:
         self._closed_cb: Optional[Callback] = None
         self._discovered_server_cb: Optional[Callback] = None
         self._reconnected_cb: Optional[Callback] = None
+        self._reconnect_to_server_handler: Optional[ReconnectToServerHandler] = None
+        self._lame_duck_mode_cb: Optional[Callback] = None
 
         self._reconnection_task: Optional[asyncio.Task[None]] = None
         self._reconnection_task_future: Optional[asyncio.Future] = None
+        # Resolved when the current connection is lost, so that waiters such as
+        # JetStream pull fetches can stop waiting for replies that will not arrive.
+        self._connection_lost_future: Optional[asyncio.Future[None]] = None
         self._max_payload: int = DEFAULT_MAX_PAYLOAD_SIZE
 
         # client id that the NATS server knows about.
         self._client_id: Optional[int] = None
+        self._client_ip: Optional[str] = None
         self._sid: int = 0
         self._subs: Dict[int, Subscription] = {}
         self._status: int = Client.DISCONNECTED
@@ -286,7 +377,6 @@ class Client:
         self._flush_queue: Optional[asyncio.Queue[asyncio.Future[Any]]] = None
         self._flusher_task: Optional[asyncio.Task] = None
         self._flush_timeout: Optional[float] = 0
-        self._hdr_parser: BytesParser = BytesParser()
 
         # New style request/response
         self._resp_map: Dict[str, asyncio.Future] = {}
@@ -294,6 +384,7 @@ class Client:
         self._nuid = NUID()
         self._inbox_prefix = bytearray(DEFAULT_INBOX_PREFIX)
         self._auth_configured: bool = False
+        self._skip_subject_validation: bool = False
 
         # NKEYS support
         #
@@ -326,7 +417,7 @@ class Client:
 
     async def connect(
         self,
-        servers: Union[str, List[str]] = ["nats://localhost:4222"],
+        servers: Union[str, List[str]] = "nats://localhost:4222",
         error_cb: Optional[ErrorCallback] = None,
         disconnected_cb: Optional[Callback] = None,
         closed_cb: Optional[Callback] = None,
@@ -336,8 +427,8 @@ class Client:
         pedantic: bool = False,
         verbose: bool = False,
         allow_reconnect: bool = True,
-        connect_timeout: int = DEFAULT_CONNECT_TIMEOUT,
-        reconnect_time_wait: int = DEFAULT_RECONNECT_TIME_WAIT,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        reconnect_time_wait: float = DEFAULT_RECONNECT_TIME_WAIT,
         max_reconnect_attempts: int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
         ping_interval: int = DEFAULT_PING_INTERVAL,
         max_outstanding_pings: int = DEFAULT_MAX_OUTSTANDING_PINGS,
@@ -347,9 +438,9 @@ class Client:
         tls: Optional[ssl.SSLContext] = None,
         tls_hostname: Optional[str] = None,
         tls_handshake_first: bool = False,
-        user: Optional[str] = None,
-        password: Optional[str] = None,
-        token: Optional[str] = None,
+        user: Optional[Union[str, CredentialCallback]] = None,
+        password: Optional[Union[str, CredentialCallback]] = None,
+        token: Optional[Union[str, TokenCallback]] = None,
         drain_timeout: int = DEFAULT_DRAIN_TIMEOUT,
         signature_cb: Optional[SignatureCallback] = None,
         user_jwt_cb: Optional[JWTCallback] = None,
@@ -360,6 +451,9 @@ class Client:
         pending_size: int = DEFAULT_PENDING_SIZE,
         flush_timeout: Optional[float] = None,
         ws_connection_headers: Optional[Dict[str, List[str]]] = None,
+        reconnect_to_server_handler: Optional[ReconnectToServerHandler] = None,
+        lame_duck_mode_cb: Optional[Callback] = None,
+        skip_subject_validation: bool = False,
     ) -> None:
         """
         Establishes a connection to NATS.
@@ -372,6 +466,10 @@ class Client:
         :param discovered_server_cb: Callback to report when a new server joins the cluster.
         :param pending_size: Max size of the pending buffer for publishing commands.
         :param flush_timeout: Max duration to wait for a forced flush to occur.
+        :param skip_subject_validation: Disable client-side validation of subjects,
+            reply subjects and queue groups on publish, subscribe and request.
+            Not recommended: the performance gain is minimal and it removes the
+            protection against CRLF injection into the protocol stream.
 
         Connecting setting all callbacks::
 
@@ -456,8 +554,9 @@ class Client:
             closed_cb,
             reconnected_cb,
             discovered_server_cb,
+            lame_duck_mode_cb,
         ]:
-            if cb and not asyncio.iscoroutinefunction(cb):
+            if cb and not inspect.iscoroutinefunction(cb):
                 raise errors.InvalidCallbackTypeError
 
         self._setup_server_pool(servers)
@@ -466,6 +565,8 @@ class Client:
         self._discovered_server_cb = discovered_server_cb
         self._reconnected_cb = reconnected_cb
         self._disconnected_cb = disconnected_cb
+        self._reconnect_to_server_handler = reconnect_to_server_handler
+        self._lame_duck_mode_cb = lame_duck_mode_cb
 
         # Custom inbox prefix
         if isinstance(inbox_prefix, str):
@@ -498,11 +599,21 @@ class Client:
         self.options["drain_timeout"] = drain_timeout
         self.options["tls_handshake_first"] = tls_handshake_first
         self.options["ws_connection_headers"] = ws_connection_headers
+        self.options["skip_subject_validation"] = skip_subject_validation
+        self._skip_subject_validation = skip_subject_validation
 
         if tls:
             self.options["tls"] = tls
         if tls_hostname:
             self.options["tls_hostname"] = tls_hostname
+
+        # A configured TLS requirement applies to every connection attempt.
+        self._tls_required = (
+            self._tls_required
+            or bool(tls)
+            or tls_handshake_first
+            or any(server.uri.scheme in ("tls", "wss") for server in self._server_pool)
+        )
 
         # Check if the username or password was set in the server URI
         server_auth_configured = False
@@ -543,9 +654,11 @@ class Client:
                     continue
                 self._err = e
                 raise e
+            except PermissionError:
+                raise
             except (OSError, errors.Error, asyncio.TimeoutError) as e:
                 self._err = e
-                await self._error_cb(e)
+                await self._run_error_callback(e)
 
                 # Bail on first attempt if reconnecting is disallowed.
                 if not self.options["allow_reconnect"]:
@@ -652,6 +765,8 @@ class Client:
             user_jwt = None
             while True:
                 line = bytearray(f.readline())
+                if not line:
+                    raise errors.InvalidUserCredentialsError
                 if b"BEGIN NATS USER JWT" in line:
                     user_jwt = bytearray(f.readline())
                     break
@@ -670,15 +785,12 @@ class Client:
         import nkeys
 
         def _get_nkeys_seed() -> nkeys.KeyPair:
-            import os
-
             if self._nkeys_seed_str:
-                seed = bytearray(self._nkeys_seed_str.encode())
+                seed = bytearray(self._nkeys_seed_str.strip().encode())
             else:
                 creds = self._nkeys_seed
                 with open(creds, "rb") as f:
-                    seed = bytearray(os.fstat(f.fileno()).st_size)
-                    f.readinto(seed)  # type: ignore[attr-defined]
+                    seed = bytearray(f.read().strip())
             key_pair = nkeys.from_seed(seed)
             del seed
             return key_pair
@@ -708,22 +820,42 @@ class Client:
         """
         await self._close(Client.CLOSED)
 
+    def _connection_lost(self) -> asyncio.Future[None]:
+        """
+        Returns a future that is resolved once the current connection is lost.
+        """
+        if self._connection_lost_future is None or self._connection_lost_future.done():
+            self._connection_lost_future = asyncio.get_running_loop().create_future()
+        return self._connection_lost_future
+
+    def _notify_connection_lost(self) -> None:
+        if self._connection_lost_future is not None and not self._connection_lost_future.done():
+            self._connection_lost_future.set_result(None)
+
     async def _close(self, status: int, do_cbs: bool = True) -> None:
         if self.is_closed:
             self._status = status
             return
         self._status = Client.CLOSED
+        self._notify_connection_lost()
 
-        # Kick the flusher once again so that Task breaks and avoid pending futures.
-        await self._flush_pending()
+        # Avoid cancelling the current task when _close is called from within
+        # one of these tasks (e.g. _read_loop via _process_op_err), otherwise
+        # the cancellation fires during the asyncio.sleep(0) below and the
+        # disconnect/close callbacks are never invoked.
+        current = asyncio.current_task()
 
-        if self._reading_task is not None and not self._reading_task.cancelled():
+        if self._reading_task is not None and not self._reading_task.cancelled() and self._reading_task is not current:
             self._reading_task.cancel()
 
-        if self._ping_interval_task is not None and not self._ping_interval_task.cancelled():
+        if (
+            self._ping_interval_task is not None
+            and not self._ping_interval_task.cancelled()
+            and self._ping_interval_task is not current
+        ):
             self._ping_interval_task.cancel()
 
-        if self._flusher_task is not None and not self._flusher_task.cancelled():
+        if self._flusher_task is not None and not self._flusher_task.cancelled() and self._flusher_task is not current:
             self._flusher_task.cancel()
 
         if self._reconnection_task is not None and not self._reconnection_task.done():
@@ -771,16 +903,17 @@ class Client:
             try:
                 await self._transport.wait_closed()
             except Exception as e:
-                await self._error_cb(e)
+                await self._run_error_callback(e)
 
         if do_cbs:
             if self._disconnected_cb is not None:
-                await self._disconnected_cb()
+                await self._run_callback(self._disconnected_cb, name="disconnected")
             if self._closed_cb is not None:
-                await self._closed_cb()
+                await self._run_callback(self._closed_cb, name="closed")
 
         # Set the client_id and subscription prefix back to None
         self._client_id = None
+        self._client_ip = None
         self._resp_sub_prefix = None
 
     async def drain(self) -> None:
@@ -818,7 +951,7 @@ class Client:
         except asyncio.TimeoutError:
             drain_is_done.exception()
             drain_is_done.cancel()
-            await self._error_cb(errors.DrainTimeoutError())
+            await self._run_error_callback(errors.DrainTimeoutError())
         except asyncio.CancelledError:
             pass
         finally:
@@ -877,6 +1010,10 @@ class Client:
                 asyncio.run(main())
 
         """
+        if not self._skip_subject_validation:
+            _validate_subject(subject)
+            if reply:
+                _validate_subject(reply)
 
         if self.is_closed:
             raise errors.ConnectionClosedError
@@ -921,9 +1058,11 @@ class Client:
                 if not key:
                     # Skip empty keys
                     continue
+                if not _HEADER_KEY_RE.fullmatch(key):
+                    raise errors.BadHeaderError(key)
                 hdr.extend(key.encode())
                 hdr.extend(b": ")
-                value = v.strip()
+                value = v.strip().translate(_HEADER_VALUE_NEWLINES)
                 hdr.extend(value.encode())
                 hdr.extend(_CRLF_)
             hdr.extend(_CRLF_)
@@ -953,11 +1092,12 @@ class Client:
         If a callback isn't provided, messages can be retrieved via an
         asynchronous iterator on the returned subscription object.
         """
-        if not subject or (" " in subject):
-            raise errors.BadSubjectError
-
-        if queue and (" " in queue):
-            raise errors.BadSubjectError
+        if self._skip_subject_validation:
+            if not subject:
+                raise errors.BadSubjectError
+        else:
+            _validate_subject(subject, strict=True)
+            _validate_queue(queue)
 
         if self.is_closed:
             raise errors.ConnectionClosedError
@@ -980,7 +1120,7 @@ class Client:
             pending_bytes_limit=pending_bytes_limit,
         )
 
-        sub._start(self._error_cb)
+        sub._start(self._run_error_callback)
         self._subs[sid] = sub
         await self._send_subscribe(sub)
         return sub
@@ -1032,6 +1172,11 @@ class Client:
         the responses.
 
         """
+        # Validated here as well as in publish() so a bad subject fails
+        # before the inbox subscription and response future are set up.
+        if not self._skip_subject_validation:
+            _validate_subject(subject)
+
         if old_style:
             # FIXME: Support headers in old style requests.
             return await self._request_old_style(subject, payload, timeout=timeout)
@@ -1121,6 +1266,30 @@ class Client:
         await self._send_command(unsub_cmd)
         await self._flush_pending()
 
+    async def rtt(self, timeout: int = DEFAULT_FLUSH_TIMEOUT) -> float:
+        """
+        Returns the round trip time between the client and server
+        in seconds by performing a PING/PONG exchange.
+        In case a pong is not returned within the allowed timeout,
+        then it will raise nats.errors.TimeoutError
+        """
+        if timeout <= 0:
+            raise errors.BadTimeoutError
+
+        if self.is_closed:
+            raise errors.ConnectionClosedError
+
+        future: asyncio.Future = asyncio.Future()
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        try:
+            await self._send_ping(future)
+            await asyncio.wait_for(future, timeout)
+        except asyncio.TimeoutError:
+            future.cancel()
+            raise errors.TimeoutError
+        return loop.time() - start
+
     async def flush(self, timeout: int = DEFAULT_FLUSH_TIMEOUT) -> None:
         """
         Sends a ping to the server expecting a pong back ensuring
@@ -1134,6 +1303,15 @@ class Client:
 
         if self.is_closed:
             raise errors.ConnectionClosedError
+
+        # If the internal loops are dead (e.g. cancelled externally by
+        # Python < 3.11 SIGINT handling), fall back to a direct flush
+        # since a PING/PONG round-trip requires the read loop.
+        if (self._reading_task is None or self._reading_task.done()) or (
+            self._flusher_task is None or self._flusher_task.done()
+        ):
+            await self._flush_pending()
+            return
 
         future: asyncio.Future = asyncio.Future()
         try:
@@ -1165,6 +1343,56 @@ class Client:
         return servers
 
     @property
+    def server_pool(self) -> List[Server]:
+        """
+        Returns a copy of the current server pool.
+        """
+        return [Server(uri=srv.uri, reconnects=srv.reconnects) for srv in self._server_pool]
+
+    def set_server_pool(self, servers: List[str]) -> None:
+        """
+        Replaces the current server pool with the provided list of server URLs.
+
+        The new pool will be used on the next reconnect attempt. It does not
+        trigger an immediate reconnect. The new pool is subject to the same
+        rules as the default one (randomization unless disabled, max reconnect
+        attempts, etc).
+
+        Unless advertised server discovery is disabled, the client will
+        continue to discover and add new servers to the pool as it receives
+        INFO messages from the server.
+
+        :param servers: List of server URLs to use as the new pool.
+        :raises errors.ConnectionClosedError: If the connection is closed.
+        """
+        if self.is_closed:
+            raise errors.ConnectionClosedError
+
+        # Parse and validate all URLs first without modifying state.
+        new_pool: List[Srv] = []
+        for server in servers:
+            uri = self._parse_server_uri(server)
+            srv = Srv(uri)
+            # Preserve state from existing pool entries.
+            for old_srv in self._server_pool:
+                if old_srv.uri.netloc == uri.netloc:
+                    srv.reconnects = old_srv.reconnects
+                    srv.did_connect = old_srv.did_connect
+                    srv.last_attempt = old_srv.last_attempt
+                    if old_srv.uri == uri:
+                        # Discovered URLs omit credentials. Retaining the same
+                        # URL must retain its inherited authentication too.
+                        srv.url_credentials = old_srv.url_credentials
+                    break
+            new_pool.append(srv)
+
+        self._tls_required = self._tls_required or any(s.uri.scheme in ("tls", "wss") for s in new_pool)
+        # Keep the active connection's identity until a reconnect selects a
+        # server from the new pool. INFO from the old connection must not
+        # inherit another seed's credentials, transport, or TLS hostname.
+        self._server_pool = new_pool
+
+    @property
     def max_payload(self) -> int:
         """
         Returns the max payload which we received from the servers INFO
@@ -1177,6 +1405,13 @@ class Client:
         Returns the client id which we received from the servers INFO
         """
         return self._client_id
+
+    @property
+    def client_ip(self) -> Optional[str]:
+        """
+        Returns the client IP as reported by the server.
+        """
+        return self._client_ip
 
     @property
     def last_error(self) -> Optional[Exception]:
@@ -1234,11 +1469,8 @@ class Client:
             raise errors.Error("nats: no ssl context provided")
         return ssl_context
 
-    async def _send_command(self, cmd: bytes, priority: bool = False) -> None:
-        if priority:
-            self._pending.insert(0, cmd)
-        else:
-            self._pending.append(cmd)
+    async def _send_command(self, cmd: bytes) -> None:
+        self._pending.append(cmd)
         self._pending_data_size += len(cmd)
         if self._max_pending_size > 0 and self._pending_data_size > self._max_pending_size:
             # Only flush force timeout on publish
@@ -1255,6 +1487,18 @@ class Client:
                 future.set_result(None)
                 return future
 
+            # If the flusher task is dead (e.g. cancelled externally by
+            # Python < 3.11 SIGINT handling), flush inline instead of
+            # queueing a future that will never be resolved.
+            if self._flusher_task is None or self._flusher_task.done():
+                if self._pending_data_size > 0:
+                    self._transport.writelines(self._pending[:])
+                    self._pending = []
+                    self._pending_data_size = 0
+                    await self._transport.drain()
+                future.set_result(None)
+                return future
+
             # kick the flusher!
             await self._flush_queue.put(future)
 
@@ -1263,47 +1507,48 @@ class Client:
                     await asyncio.wait_for(future, self._flush_timeout)
                 except asyncio.TimeoutError:
                     # Report to the async callback that there was a timeout.
-                    await self._error_cb(errors.FlushTimeoutError())
+                    await self._run_error_callback(errors.FlushTimeoutError())
 
         except asyncio.CancelledError:
             pass
 
+    @staticmethod
+    def _parse_server_uri(connect_url: str) -> ParseResult:
+        """
+        Parse a single server URL string into a ParseResult.
+        Handles scheme defaults and port defaults.
+        """
+        try:
+            if "://" in connect_url:
+                normalized = connect_url
+            elif ":" in connect_url:
+                normalized = f"nats://{connect_url}"
+            else:
+                normalized = f"nats://{connect_url}:4222"
+            uri = urlparse(normalized)
+            if uri.scheme not in ("nats", "tls", "ws", "wss"):
+                raise ValueError("unsupported server URL scheme")
+
+            if uri.port is None and uri.scheme not in ("ws", "wss"):
+                # Keep the scheme and any userinfo, add the default port.
+                uri = uri._replace(netloc=f"{uri.netloc.rstrip(':')}:4222")
+        except ValueError:
+            raise errors.Error("nats: invalid connect url option")
+
+        if uri.hostname is None or uri.hostname == "none":
+            raise errors.Error("nats: invalid hostname in connect url")
+        return uri
+
     def _setup_server_pool(self, connect_url: Union[List[str]]) -> None:
         if isinstance(connect_url, str):
-            try:
-                if "nats://" in connect_url or "tls://" in connect_url:
-                    # Closer to how the Go client handles this.
-                    # e.g. nats://localhost:4222
-                    uri = urlparse(connect_url)
-                elif "ws://" in connect_url or "wss://" in connect_url:
-                    uri = urlparse(connect_url)
-                elif ":" in connect_url:
-                    # Expand the scheme for the user
-                    # e.g. localhost:4222
-                    uri = urlparse(f"nats://{connect_url}")
-                else:
-                    # Just use the endpoint with the default NATS port.
-                    # e.g. demo.nats.io
-                    uri = urlparse(f"nats://{connect_url}:4222")
-
-                # In case only endpoint with scheme was set.
-                # e.g. nats://demo.nats.io or localhost:
-                # the ws and wss do not need a default port as the transport will assume 80 and 443, respectively
-                if uri.port is None and uri.scheme not in ("ws", "wss"):
-                    uri = urlparse(f"nats://{uri.hostname}:4222")
-            except ValueError:
-                raise errors.Error("nats: invalid connect url option")
-
-            if uri.hostname is None or uri.hostname == "none":
-                raise errors.Error("nats: invalid hostname in connect url")
+            uri = self._parse_server_uri(connect_url)
             self._server_pool.append(Srv(uri))
         elif isinstance(connect_url, list):
-            try:
-                for server in connect_url:
-                    uri = urlparse(server)
-                    self._server_pool.append(Srv(uri))
-            except ValueError:
-                raise errors.Error("nats: invalid connect url option")
+            for server in connect_url:
+                # Route through _parse_server_uri so the list path shares
+                # the single-string path's scheme/port defaults.
+                uri = self._parse_server_uri(server)
+                self._server_pool.append(Srv(uri))
             # make sure protocols aren't mixed
             if not (
                 all(server.uri.scheme in ("nats", "tls") for server in self._server_pool)
@@ -1312,6 +1557,39 @@ class Client:
                 raise errors.Error("nats: mixing of websocket and non websocket URLs is not allowed")
         else:
             raise errors.Error("nats: invalid connect url option")
+
+    async def _connect_to_server(self, s: Srv) -> None:
+        """
+        Establishes a TCP/WebSocket connection to the given server.
+        """
+        s.last_attempt = time.monotonic()
+        # Each attempt owns a fresh transport, including after a failed handshake.
+        if self._transport is not None:
+            self._transport.close()
+            try:
+                await self._transport.wait_closed()
+            except OSError:
+                pass
+        self._transport_encrypted = False
+        websocket = s.uri.scheme in ("ws", "wss")
+        if websocket:
+            self._transport = WebSocketTransport(ws_headers=self.options["ws_connection_headers"])
+        else:
+            self._transport = TcpTransport()
+        if websocket and self._tls_required:
+            await self._transport.connect_tls(
+                s.uri._replace(scheme="wss"),
+                ssl_context=self.ssl_context,
+                buffer_size=DEFAULT_BUFFER_SIZE,
+                connect_timeout=self.options["connect_timeout"],
+            )
+            self._transport_encrypted = True
+        else:
+            await self._transport.connect(
+                s.uri,
+                buffer_size=DEFAULT_BUFFER_SIZE,
+                connect_timeout=self.options["connect_timeout"],
+            )
 
     async def _select_next_server(self) -> None:
         """
@@ -1338,27 +1616,7 @@ class Client:
                 # Backoff connecting to server if we attempted recently.
                 await asyncio.sleep(self.options["reconnect_time_wait"])
             try:
-                s.last_attempt = time.monotonic()
-                if not self._transport:
-                    if s.uri.scheme in ("ws", "wss"):
-                        self._transport = WebSocketTransport(ws_headers=self.options["ws_connection_headers"])
-                    else:
-                        # use TcpTransport as a fallback
-                        self._transport = TcpTransport()
-                if s.uri.scheme == "wss":
-                    # wss is expected to connect directly with tls
-                    await self._transport.connect_tls(
-                        s.uri,
-                        ssl_context=self.ssl_context,
-                        buffer_size=DEFAULT_BUFFER_SIZE,
-                        connect_timeout=self.options["connect_timeout"],
-                    )
-                else:
-                    await self._transport.connect(
-                        s.uri,
-                        buffer_size=DEFAULT_BUFFER_SIZE,
-                        connect_timeout=self.options["connect_timeout"],
-                    )
+                await self._connect_to_server(s)
                 self._current_server = s
                 break
             except Exception as e:
@@ -1366,7 +1624,7 @@ class Client:
                 s.reconnects += 1
 
                 self._err = e
-                await self._error_cb(e)
+                await self._run_error_callback(e)
                 continue
 
     async def _process_err(self, err_msg: str) -> None:
@@ -1378,6 +1636,10 @@ class Client:
             await self._process_op_err(errors.StaleConnectionError())
             return
 
+        if AUTHENTICATION_EXPIRED in err_msg:
+            await self._process_op_err(errors.AuthenticationExpiredError())
+            return
+
         if AUTHORIZATION_VIOLATION in err_msg:
             self._err = errors.AuthorizationError()
         else:
@@ -1387,7 +1649,7 @@ class Client:
             self._err = err
 
             if PERMISSIONS_ERR in m:
-                await self._error_cb(err)
+                await self._run_error_callback(err)
                 return
 
         do_cbs = False
@@ -1398,6 +1660,21 @@ class Client:
         # do not cause the server to close the connection.
         # For now we handle similar as other clients and close.
         asyncio.create_task(self._close(Client.CLOSED, do_cbs))
+
+    async def force_reconnect(self) -> None:
+        """
+        Initiate a reconnection to another server in the pool.
+        """
+        if self.is_closed or self.is_reconnecting or not self.is_connected:
+            return
+        if not self.options["allow_reconnect"]:
+            return
+        self._status = Client.RECONNECTING
+        self._notify_connection_lost()
+        self._ps.reset()
+        if self._reconnection_task is not None and not self._reconnection_task.cancelled():
+            self._reconnection_task.cancel()
+        self._reconnection_task = asyncio.get_running_loop().create_task(self._attempt_reconnect())
 
     async def _process_op_err(self, e: Exception) -> None:
         """
@@ -1411,6 +1688,7 @@ class Client:
 
         if self.options["allow_reconnect"] and (self.is_connected or self.is_connecting):
             self._status = Client.RECONNECTING
+            self._notify_connection_lost()
             self._ps.reset()
 
             if self._reconnection_task is not None and not self._reconnection_task.cancelled():
@@ -1439,11 +1717,11 @@ class Client:
             try:
                 await self._transport.wait_closed()
             except Exception as e:
-                await self._error_cb(e)
+                await self._run_error_callback(e)
 
         self._err = None
         if self._disconnected_cb is not None:
-            await self._disconnected_cb()
+            await self._run_callback(self._disconnected_cb, name="disconnected")
 
         if self.is_closed:
             return
@@ -1456,10 +1734,50 @@ class Client:
         self._reconnection_task_future = asyncio.Future()
         while True:
             try:
-                # Try to establish a TCP connection to a server in
-                # the cluster then send CONNECT command to it.
-                await self._select_next_server()
-                assert self._transport, "_select_next_server must've set _transport"
+                if self._reconnect_to_server_handler is not None:
+                    # Invoke the user-provided handler to select a server.
+                    max_reconnect = self.options["max_reconnect_attempts"]
+                    if max_reconnect > 0:
+                        eligible = [s for s in self._server_pool if s.reconnects <= max_reconnect]
+                    else:
+                        eligible = list(self._server_pool)
+
+                    if len(eligible) == 0:
+                        raise errors.NoServersError
+
+                    server_snapshot = [Server(uri=s.uri, reconnects=s.reconnects) for s in eligible]
+                    try:
+                        selected, callback_delay = self._reconnect_to_server_handler(
+                            server_snapshot, self._server_info.copy()
+                        )
+                    except Exception as e:
+                        await self._run_error_callback(e)
+                        continue
+
+                    if selected is not None:
+                        matched = None
+                        for s in eligible:
+                            if s.uri.netloc == selected.uri.netloc:
+                                matched = s
+                                break
+                        if matched is not None:
+                            self._current_server = matched
+                        else:
+                            await self._run_error_callback(errors.ServerNotInPoolError())
+                            selected = None
+
+                    if selected is None:
+                        self._current_server = eligible[0]
+
+                    if callback_delay > 0:
+                        await asyncio.sleep(callback_delay)
+
+                    await self._connect_to_server(self._current_server)
+                else:
+                    # Default server selection via round-robin.
+                    await self._select_next_server()
+
+                assert self._transport
                 await self._process_connect_init()
 
                 # Consider a reconnect to be done once CONNECT was
@@ -1496,24 +1814,21 @@ class Client:
 
                 await self._transport.drain()
 
-                # Flush pending data before continuing in connected status.
-                # FIXME: Could use future here and wait for an error result
-                # to bail earlier in case there are errors in the connection.
-                # await self._flush_pending(force_flush=True)
-                await self._flush_pending()
                 self._status = Client.CONNECTED
                 await self.flush()
                 if self._reconnected_cb is not None:
-                    await self._reconnected_cb()
+                    await self._run_callback(self._reconnected_cb, name="reconnected")
                 self._reconnection_task_future = None
                 break
             except errors.NoServersError as e:
                 self._err = e
                 await self.close()
                 break
+            except PermissionError:
+                raise
             except (OSError, errors.Error, asyncio.TimeoutError) as e:
                 self._err = e
-                await self._error_cb(e)
+                await self._run_error_callback(e)
                 self._status = Client.RECONNECTING
                 self._current_server.last_attempt = time.monotonic()
                 self._current_server.reconnects += 1
@@ -1552,19 +1867,41 @@ class Client:
                     options["jwt"] = jwt.decode()
                 elif self._public_nkey is not None:
                     options["nkey"] = self._public_nkey
+
+                # Token can be sent alongside nkey/JWT for auth callouts.
+                if self.options["token"] is not None:
+                    token = self.options["token"]
+                    if callable(token):
+                        token = token()
+                    options["auth_token"] = token
+                if self.options["password"] is not None:
+                    password = self.options["password"]
+                    if callable(password):
+                        password = password()
+                    options["pass"] = password
             # In case there is no password, then consider handle
             # sending a token instead.
             elif self.options["user"] is not None and self.options["password"] is not None:
-                options["user"] = self.options["user"]
-                options["pass"] = self.options["password"]
+                user = self.options["user"]
+                if callable(user):
+                    user = user()
+                password = self.options["password"]
+                if callable(password):
+                    password = password()
+                options["user"] = user
+                options["pass"] = password
             elif self.options["token"] is not None:
-                options["auth_token"] = self.options["token"]
-            elif self._current_server and self._current_server.uri.username is not None:
-                if self._current_server.uri.password is None:
-                    options["auth_token"] = self._current_server.uri.username
+                token = self.options["token"]
+                if callable(token):
+                    token = token()
+                options["auth_token"] = token
+            elif self._current_server and self._current_server.url_credentials is not None:
+                user, password = self._current_server.url_credentials
+                if password is None:
+                    options["auth_token"] = user
                 else:
-                    options["user"] = self._current_server.uri.username
-                    options["pass"] = self._current_server.uri.password
+                    options["user"] = user
+                    options["pass"] = password
 
         if self.options["name"] is not None:
             options["name"] = self.options["name"]
@@ -1587,9 +1924,52 @@ class Client:
         """
         if len(self._pongs) > 0:
             future = self._pongs.pop(0)
-            future.set_result(True)
+            # The future is already done if its flush() timed out or was cancelled.
+            if not future.done():
+                future.set_result(True)
             self._pongs_received += 1
             self._pings_outstanding = 0
+
+    @staticmethod
+    def _parse_header_lines(raw: bytes) -> Dict[str, str]:
+        """Parse a NATS message-header block (`Name: Value\\r\\n` per line).
+
+        NATS headers are HTTP-flavoured but not emails — no RFC 2047
+        encoded-words, no folding, no charset decoding. A byte-level
+        split + decode avoids `email.parser.BytesParser`'s Header-object
+        return for non-ASCII values, which silently dropped the entire
+        headers dict via `_default_error_callback` (see #491, #924).
+
+        Values are decoded with `errors="replace"` so malformed UTF-8
+        becomes U+FFFD rather than raising. Net improvement over the
+        previous silent-`None` failure, but a U+FFFD in a value may
+        indicate transport corruption rather than an intentional code
+        point — callers needing to round-trip raw bytes can use
+        `errors="surrogateescape"` instead.
+        """
+        out: Dict[str, str] = {}
+        for line in raw.split(_CRLF_):
+            if not line:
+                continue
+            # Split on `:` (not `: `) so `Name:Value` and `Name:\tValue`
+            # forms parse — `email.parser` normalised OWS after the
+            # colon, so accepting them here keeps behaviour parity.
+            name, sep, value = line.partition(b":")
+            if not sep:
+                continue
+            try:
+                key = name.strip().decode("ascii")
+            except UnicodeDecodeError:
+                # Malformed name (non-ASCII bytes) — skip rather than emit
+                # a U+FFFD-laced key that's unreachable via normal lookup.
+                continue
+            # Header names are tokens; whitespace inside the name is
+            # invalid (RFC 5322 §3.6.8 — same rule the existing
+            # `fast_mail_parser` post-pass enforces).
+            if any(c.isspace() for c in key):
+                continue
+            out[key] = value.strip().decode("utf-8", "replace")
+        return out
 
     def _is_control_message(self, data, header: Dict[str, str]) -> Optional[str]:
         if len(data) > 0:
@@ -1640,9 +2020,7 @@ class Client:
                 i = desc.find(_CRLF_)
                 if i > 0:
                     hdr[nats.js.api.Header.DESCRIPTION] = desc[:i].decode()
-                    parsed_hdr = self._hdr_parser.parsebytes(desc[i + _CRLF_LEN_ :])
-                    for k, v in parsed_hdr.items():
-                        hdr[k] = v
+                    hdr.update(self._parse_header_lines(desc[i + _CRLF_LEN_ :]))
                 else:
                     # Just inline status...
                     hdr[nats.js.api.Header.DESCRIPTION] = desc.decode()
@@ -1660,7 +2038,7 @@ class Client:
             if parse_email:
                 parsed_hdr = parse_email(raw_headers).headers
             else:
-                parsed_hdr = {k.strip(): v.strip() for k, v in self._hdr_parser.parsebytes(raw_headers).items()}
+                parsed_hdr = self._parse_header_lines(raw_headers)
             if hdr:
                 hdr.update(parsed_hdr)
             else:
@@ -1675,7 +2053,7 @@ class Client:
                     del hdr[k]
 
         except Exception as e:
-            await self._error_cb(e)
+            await self._run_error_callback(e)
             return hdr
 
         return hdr or None
@@ -1736,10 +2114,9 @@ class Client:
             # OrderedConsumer: checkOrderedMsgs
             if not ctrl_msg and jsi._ordered and msg.reply:
                 did_reset = None
-                tokens = Msg.Metadata._get_metadata_fields(msg.reply)
-                # FIXME: Support JS Domains.
-                sseq = int(tokens[5])
-                dseq = int(tokens[6])
+                meta = msg.metadata
+                sseq = meta.sequence.stream
+                dseq = meta.sequence.consumer
                 if dseq != jsi._dseq:
                     # Pick up from where we last left.
                     did_reset = await jsi.reset_ordered_consumer(jsi._sseq + 1)
@@ -1771,14 +2148,16 @@ class Client:
                     # so it would not be pending data.
                     sub._pending_size -= payload_size
 
-                    await self._error_cb(
+                    await self._run_error_callback(
                         errors.SlowConsumerError(subject=msg.subject, reply=msg.reply, sid=sid, sub=sub)
                     )
                     return
                 sub._pending_queue.put_nowait(msg)
             except asyncio.QueueFull:
                 sub._pending_size -= len(msg.data)
-                await self._error_cb(errors.SlowConsumerError(subject=msg.subject, reply=msg.reply, sid=sid, sub=sub))
+                await self._run_error_callback(
+                    errors.SlowConsumerError(subject=msg.subject, reply=msg.reply, sid=sid, sub=sub)
+                )
 
             # Store the ACK metadata from the message to
             # compare later on with the received heartbeat.
@@ -1838,28 +2217,36 @@ class Client:
             if info["connect_urls"]:
                 connect_urls = []
                 for connect_url in info["connect_urls"]:
-                    scheme = ""
-                    if self._current_server.uri.scheme == "tls":
-                        scheme = "tls"
+                    if self._current_server.uri.scheme in ("ws", "wss"):
+                        scheme = "wss" if self._tls_required else "ws"
                     else:
-                        scheme = "nats"
+                        scheme = "tls" if self._tls_required else "nats"
 
-                    uri = urlparse(f"{scheme}://{connect_url}")
+                    # Discovery supplies an address, never authentication or a
+                    # transport choice. Strip userinfo before storing the URI.
+                    if not isinstance(connect_url, str) or "://" in connect_url:
+                        continue
+                    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in connect_url):
+                        continue
+                    try:
+                        uri = urlparse(f"{scheme}://{connect_url}")
+                        if not uri.hostname or not uri.port or uri.path or uri.params or uri.query or uri.fragment:
+                            continue
+                        uri = uri._replace(netloc=uri.netloc.rsplit("@", 1)[-1])
+                    except ValueError:
+                        continue
                     srv = Srv(uri)
                     srv.discovered = True
+                    srv.url_credentials = self._current_server.url_credentials
 
                     # Check whether we should reuse the original hostname.
-                    if (
-                        "tls_required" in self._server_info
-                        and self._server_info["tls_required"]
-                        and self._host_is_ip(uri.hostname)
-                    ):
-                        srv.tls_name = self._current_server.uri.hostname
+                    if (self._tls_required or self._server_info.get("tls_required")) and self._host_is_ip(uri.hostname):
+                        srv.tls_name = self._current_server.tls_name or self._current_server.uri.hostname
 
                     # Filter for any similar server in the server pool already.
                     should_add = True
                     for s in self._server_pool:
-                        if uri.netloc == s.uri.netloc:
+                        if (uri.hostname, uri.port) == (s.uri.hostname, s.uri.port):
                             should_add = False
                     if should_add:
                         connect_urls.append(srv)
@@ -1870,7 +2257,11 @@ class Client:
                     self._server_pool.append(srv)
 
                 if not initial_connection and connect_urls and self._discovered_server_cb:
-                    await self._discovered_server_cb()
+                    await self._run_callback(self._discovered_server_cb, name="discovered server")
+
+        if not initial_connection and info.get("ldm", False):
+            if self._lame_duck_mode_cb is not None:
+                await self._run_callback(self._lame_duck_mode_cb, name="lame duck mode")
 
     def _host_is_ip(self, connect_url: Optional[str]) -> bool:
         if connect_url is None:
@@ -1901,13 +2292,15 @@ class Client:
             hostname = self._current_server.uri.hostname
 
         handshake_first = self.options["tls_handshake_first"]
-        if handshake_first:
+        if handshake_first and not self._transport_encrypted:
             await self._transport.connect_tls(
                 hostname,
                 self.ssl_context,
                 DEFAULT_BUFFER_SIZE,
                 self.options["connect_timeout"],
             )
+
+            self._transport_encrypted = True
 
         connection_completed = self._transport.readline()
         info_line = await asyncio.wait_for(connection_completed, self.options["connect_timeout"])
@@ -1919,6 +2312,10 @@ class Client:
 
         try:
             srv_info = json.loads(info.decode())
+            if not self._transport_encrypted and (self._tls_required or srv_info.get("tls_required")):
+                # Discovery from the plaintext greeting is unauthenticated. A
+                # successful TLS upgrade cannot make that earlier list trusted.
+                srv_info.pop("connect_urls", None)
             self._server_info = srv_info
         except Exception:
             raise errors.Error("nats: info message, json parse error")
@@ -1938,21 +2335,22 @@ class Client:
         if "client_id" in self._server_info:
             self._client_id = self._server_info["client_id"]
 
-        if (
-            "tls_required" in self._server_info
-            and self._server_info["tls_required"]
-            and self._current_server.uri.scheme != "ws"
-        ):
-            if not handshake_first:
-                await self._transport.drain()  # just in case something is left
+        if "client_ip" in self._server_info:
+            self._client_ip = self._server_info["client_ip"]
 
-                # connect to transport via tls
+        if not self._transport_encrypted:
+            server_requires_tls = bool(srv_info.get("tls_required"))
+            if self._tls_required and not (server_requires_tls or srv_info.get("tls_available")):
+                raise errors.SecureConnWantedError()
+            if self._tls_required or server_requires_tls:
+                await self._transport.drain()
                 await self._transport.connect_tls(
                     hostname,
                     self.ssl_context,
                     DEFAULT_BUFFER_SIZE,
                     self.options["connect_timeout"],
                 )
+                self._transport_encrypted = True
 
         # Refresh state of parser upon reconnect.
         if self.is_reconnecting:
@@ -1980,8 +2378,20 @@ class Client:
         self._transport.write(PING_PROTO)
         await self._transport.drain()
 
-        future = self._transport.readline()
-        next_op = await asyncio.wait_for(future, self.options["connect_timeout"])
+        async def read_connect_response():
+            while True:
+                response = await self._transport.readline()
+                if not response.startswith(INFO_OP + _SPC_):
+                    return response
+                # Servers may publish a fresh discovery list over TLS before
+                # replying to PING. These bytes arrived on the current transport.
+                try:
+                    info = json.loads(response[len(INFO_OP) + 1 :])
+                except (ValueError, UnicodeError):
+                    raise errors.Error("nats: info message, json parse error")
+                await self._process_info(info, initial_connection=True)
+
+        next_op = await asyncio.wait_for(read_connect_response(), self.options["connect_timeout"])
 
         if PONG_PROTO in next_op:
             self._status = Client.CONNECTED
@@ -2034,7 +2444,7 @@ class Client:
                     self._pending_data_size = 0
                     await self._transport.drain()
             except OSError as e:
-                await self._error_cb(e)
+                await self._run_error_callback(e)
                 await self._process_op_err(e)
                 break
             except (asyncio.CancelledError, RuntimeError, AttributeError):
@@ -2075,7 +2485,7 @@ class Client:
                     break
                 if self._transport.at_eof():
                     err = errors.UnexpectedEOF()
-                    await self._error_cb(err)
+                    await self._run_error_callback(err)
                     await self._process_op_err(err)
                     break
 
@@ -2091,9 +2501,8 @@ class Client:
                 break
             except Exception as ex:
                 _logger.error("nats: encountered error", exc_info=ex)
+                await self._process_op_err(ex)
                 break
-            # except asyncio.InvalidStateError:
-            #     pass
 
     async def __aenter__(self) -> "Client":
         """For when NATS client is used in a context manager"""

@@ -84,6 +84,16 @@ class BadSubjectError(Error):
         return "nats: invalid subject"
 
 
+class BadHeaderError(Error):
+    def __init__(self, key: str = "") -> None:
+        self.key = key
+
+    def __str__(self) -> str:
+        if self.key:
+            return f"nats: invalid header: {self.key!r}"
+        return "nats: invalid header"
+
+
 class SlowConsumerError(Error):
     def __init__(self, subject: str, reply: str, sid: int, sub: Subscription) -> None:
         self.subject = subject
@@ -98,6 +108,11 @@ class SlowConsumerError(Error):
 class BadTimeoutError(Error):
     def __str__(self) -> str:
         return "nats: timeout invalid"
+
+
+class AuthenticationExpiredError(Error):
+    def __str__(self) -> str:
+        return "nats: authentication expired"
 
 
 class AuthorizationError(Error):
@@ -148,6 +163,11 @@ class InvalidCallbackTypeError(Error):
 class ProtocolError(Error):
     def __str__(self) -> str:
         return "nats: protocol error"
+
+
+class ServerNotInPoolError(Error):
+    def __str__(self) -> str:
+        return "nats: selected server is not in the pool"
 
 
 class NotJSMessageError(Error):

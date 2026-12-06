@@ -30,9 +30,6 @@ jobs:
             matrix:
                 os: ["ubuntu-latest", "macos-latest"]
         env:
-            # Compare base vs head on the SAME machine; storage lives outside the
-            # repo so switching git refs never touches it.
-            BENCH_STORAGE: ${{ runner.temp }}/benchmarks
             BENCH_PATHS: benches/bench_protocol.py benches/bench_client.py
             COMPARE_FAIL: ${{ inputs.compare-fail || 'median:25%' }}
         defaults:
@@ -88,12 +85,14 @@ jobs:
             - name: Install dependencies (base)
               run: uv sync --dev
 
+            # Results are stored under $RUNNER_TEMP, outside the repo, so switching
+            # git refs never touches them.
             - name: Run benchmarks (base)
               run: |
                   uv run pytest $BENCH_PATHS \
                       --benchmark-only \
                       --benchmark-save=base \
-                      --benchmark-storage="file://$BENCH_STORAGE" \
+                      --benchmark-storage="file://$RUNNER_TEMP/benchmarks" \
                       --benchmark-json="$RUNNER_TEMP/base.json"
 
             # --- Candidate: the PR head, compared against the baseline ------------
@@ -110,7 +109,7 @@ jobs:
               run: |
                   uv run pytest $BENCH_PATHS \
                       --benchmark-only \
-                      --benchmark-storage="file://$BENCH_STORAGE" \
+                      --benchmark-storage="file://$RUNNER_TEMP/benchmarks" \
                       --benchmark-compare=0001 \
                       --benchmark-compare-fail="$COMPARE_FAIL" \
                       --benchmark-json="$RUNNER_TEMP/head.json"

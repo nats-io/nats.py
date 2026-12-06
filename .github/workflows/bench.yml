@@ -116,6 +116,34 @@ jobs:
                       --benchmark-compare-fail="$COMPARE_FAIL" \
                       --benchmark-json="$RUNNER_TEMP/head.json"
 
+            - name: Summarize
+              if: ${{ !cancelled() }}
+              shell: bash
+              run: |
+                  results=()
+                  for file in "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json"; do
+                      if [ -s "$file" ]; then
+                          results+=("$file")
+                      fi
+                  done
+                  {
+                      echo "### Benchmarks ($RUNNER_OS)"
+                      echo
+                      if [ "${#results[@]}" -eq 0 ]; then
+                          echo "No benchmark results were produced."
+                      else
+                          echo "Base vs head on the same runner. The job fails when a median regresses past \`$COMPARE_FAIL\`."
+                          echo
+                          echo '```text'
+                          uv run pytest-benchmark compare "${results[@]}" \
+                              --group-by=fullname \
+                              --sort=name \
+                              --name=short \
+                              --columns=median,iqr,rounds
+                          echo '```'
+                      fi
+                  } >>"$GITHUB_STEP_SUMMARY"
+
             - name: Upload benchmark results
               if: always()
               uses: actions/upload-artifact@v4

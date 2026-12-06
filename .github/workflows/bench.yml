@@ -86,8 +86,10 @@ jobs:
               run: uv sync --dev
 
             # Results are stored under $RUNNER_TEMP, outside the repo, so switching
-            # git refs never touches them.
+            # git refs never touches them. A failure here is not fatal: benchmarks
+            # the base cannot run are reported for the head only.
             - name: Run benchmarks (base)
+              continue-on-error: true
               run: |
                   uv run pytest $BENCH_PATHS \
                       --benchmark-only \

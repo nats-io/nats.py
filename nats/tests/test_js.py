@@ -2471,6 +2471,29 @@ class ConsumerResetUnitTest(unittest.TestCase):
 
 class SubscribeTest(SingleJetStreamServerTestCase):
     @async_test
+    async def test_existing_durable_must_match_subscription_subject_and_mode(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="BIND", subjects=["bind.*"])
+            for pull in (True, False):
+                name = "PULL" if pull else "PUSH"
+                config = api.ConsumerConfig(durable_name=name, filter_subject="bind.one")
+                if not pull:
+                    config.deliver_subject = nc.new_inbox()
+                await js.add_consumer("BIND", config=config)
+                subscribe = js.pull_subscribe if pull else js.subscribe
+                wrong_mode = js.subscribe if pull else js.pull_subscribe
+                with pytest.raises(nats.js.errors.Error, match="subject"):
+                    await subscribe("bind.two", durable=name, stream="BIND")
+                with pytest.raises(nats.js.errors.Error, match="consumer"):
+                    await wrong_mode("bind.one", durable=name, stream="BIND")
+                sub = await subscribe("bind.one", durable=name, stream="BIND")
+                await sub.unsubscribe()
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_queue_subscribe_deliver_group(self):
         nc = await nats.connect()
         js = nc.jetstream()

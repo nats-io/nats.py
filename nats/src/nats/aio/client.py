@@ -855,6 +855,7 @@ class Client:
         if self.is_closed:
             self._status = status
             return
+        was_connecting = self.is_connecting or self.is_reconnecting
         self._status = Client.CLOSED
         self._notify_connection_lost()
 
@@ -895,8 +896,15 @@ class Client:
 
         if self._current_server is not None and self._transport:
             # In case there is any pending data at this point, flush before disconnecting.
-            if self._pending:
-                await self._transport_flush()
+            with contextlib.suppress(ConnectionResetError):
+                if was_connecting:
+                    # A connect/reconnect handshake may still be in flight on
+                    # this transport; it expects CONNECT next, so pending data
+                    # must not be written into it. Only drain whatever the
+                    # handshake itself already wrote.
+                    await self._transport_drain()
+                elif self._pending:
+                    await self._transport_flush()
         # Cleanup subscriptions since not reconnecting so no need
         # to replay the subscriptions anymore.
         for sub in self._subs.values():
@@ -911,6 +919,9 @@ class Client:
                 for fut in sub._pending_next_msgs_calls.values():
                     fut.cancel()
                 sub._pending_next_msgs_calls.clear()
+            # Old style requests wait on a subscription future instead of next_msg.
+            if sub._future is not None and not sub._future.done():
+                sub._future.set_exception(errors.ConnectionClosedError())
         self._subs.clear()
 
         if self._transport is not None:
@@ -1480,7 +1491,12 @@ class Client:
         """
         Safe transport drain, either re-entrant or serialized
         """
-        async with self._transport_drain_lock:
+        lock = self._transport_drain_lock
+        if lock is None:
+            # Not connected via connect() (e.g. scripted transports).
+            await self._transport.drain()
+            return
+        async with lock:
             await self._transport.drain()
 
     async def _transport_flush(self):
@@ -1719,13 +1735,13 @@ class Client:
                 # Cancel the previous task in case it may still be running.
                 self._reconnection_task.cancel()
 
-            self._reconnection_task = asyncio.get_running_loop().create_task(self._attempt_reconnect())
+            self._reconnection_task = asyncio.get_running_loop().create_task(self._attempt_reconnect(e))
         else:
             self._process_disconnect()
             self._err = e
             await self._close(Client.CLOSED, True)
 
-    async def _attempt_reconnect(self) -> None:
+    async def _attempt_reconnect(self, disconnect_err: Optional[Exception] = None) -> None:
         assert self._current_server, "Client.connect must be called first"
         if self._reading_task is not None and not self._reading_task.cancelled():
             self._reading_task.cancel()
@@ -1743,9 +1759,15 @@ class Client:
             except Exception as e:
                 await self._run_error_callback(e)
 
-        self._err = None
-        if self._disconnected_cb is not None:
-            await self._run_callback(self._disconnected_cb, name="disconnected")
+        # Expose the cause of the disconnect to disconnected_cb through
+        # last_error, as the non-reconnecting path does, then clear it so
+        # the reconnect attempts start from a clean state.
+        self._err = disconnect_err
+        try:
+            if self._disconnected_cb is not None:
+                await self._run_callback(self._disconnected_cb, name="disconnected")
+        finally:
+            self._err = None
 
         if self.is_closed:
             return

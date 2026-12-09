@@ -853,8 +853,6 @@ class PullConsumer(Consumer):
         no_wait: bool,
     ) -> MessageBatch:
         jetstream = self._stream._jetstream
-        inbox = new_inbox()
-        subscription = await jetstream.client.subscribe(inbox)
 
         request: dict[str, Any] = {"batch": batch, "no_wait": no_wait}
 
@@ -883,8 +881,19 @@ class PullConsumer(Consumer):
         subject = f"{api_prefix}.CONSUMER.MSG.NEXT.{self.stream_name}.{self.name}"
         payload = json.dumps(request).encode()
 
-        await jetstream.client.publish(subject, payload=payload, reply=inbox)
-
-        return PullMessageBatch(
-            subscription=subscription, batch_size=batch, jetstream=jetstream, max_wait=max_wait, heartbeat=heartbeat
-        )
+        inbox = new_inbox()
+        subscription = await jetstream.client.subscribe(inbox)
+        try:
+            await jetstream.client.publish(subject, payload=payload, reply=inbox)
+            return PullMessageBatch(
+                subscription=subscription, batch_size=batch, jetstream=jetstream, max_wait=max_wait, heartbeat=heartbeat
+            )
+        except (Exception, asyncio.CancelledError) as setup_error:
+            try:
+                await subscription.unsubscribe()
+            except Exception as cleanup_error:
+                # No caller owns this inbox. Do not replay it on reconnect
+                # if the transport also failed while sending UNSUB.
+                subscription._close_local(immediate=True)
+                raise setup_error from cleanup_error
+            raise

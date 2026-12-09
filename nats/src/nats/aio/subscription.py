@@ -99,6 +99,7 @@ class Subscription:
 
         # For JetStream enabled subscriptions.
         self._jsi: Optional[JetStreamContext._JSI] = None
+        self._pull_inbox = False
 
     @property
     def subject(self) -> str:
@@ -201,10 +202,19 @@ class Subscription:
             # For sync subscriptions we will consider a message
             # to be done once it has been consumed by the client
             # regardless of whether it has been processed.
-            self._pending_queue.task_done()
+            self._finish_msg(msg)
             return msg
         finally:
             self._pending_next_msgs_calls.pop(task_name, None)
+
+    def _is_pull_status(self, msg: Msg) -> bool:
+        # Empty server statuses have no acknowledgement subject. An empty
+        # JetStream data message still carries its acknowledgement subject.
+        return bool(self._pull_inbox and not msg.reply and not msg.data and msg.headers and msg.headers.get("Status"))
+
+    def _finish_msg(self, msg: Msg) -> None:
+        if not self._is_pull_status(msg):
+            self._pending_queue.task_done()
 
     def _start(self, error_cb):
         """
@@ -358,8 +368,8 @@ class _SubscriptionMessageIterator:
         sub = self._sub
 
         if get_task in finished:
-            self._queue.task_done()
             msg = get_task.result()
+            self._sub._finish_msg(msg)
             self._sub._pending_size -= len(msg.data)
 
             # Unblock the iterator in case it has already received enough messages.

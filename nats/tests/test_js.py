@@ -459,6 +459,56 @@ class PullSubscribeTest(SingleJetStreamServerTestCase):
         await asyncio.sleep(1)
 
     @async_test
+    async def test_drain_with_unread_pull_expiration(self):
+        errors = []
+
+        async def error_cb(err):
+            errors.append(err)
+
+        nc = await nats.connect(drain_timeout=0.5, error_cb=error_cb)
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="LATE", subjects=["late"])
+            sub = await js.pull_subscribe("late", "durable")
+            # Cancel the fetch after the server accepted the request. Its 408
+            # will arrive on the shared inbox after the caller has left.
+            fetch = asyncio.create_task(sub.fetch(1, timeout=0.5))
+            while not (await sub.consumer_info()).num_waiting:
+                await asyncio.sleep(0.01)
+            fetch.cancel()
+            await asyncio.gather(fetch, return_exceptions=True)
+            while not sub.pending_msgs:
+                await asyncio.sleep(0.01)
+            await nc.drain()
+            assert not errors
+        finally:
+            await nc.close()
+
+    @async_test
+    async def test_pull_drain_waits_for_buffered_data_after_status(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="BUFFER", subjects=["buffer"])
+            sub = await js.pull_subscribe("buffer", "durable")
+            await nc.publish(sub._nms, b'{"batch":1,"no_wait":true}', reply=sub._deliver)
+            while sub.pending_msgs != 1:
+                await asyncio.sleep(0.01)
+            await js.publish("buffer", b"")
+            await nc.publish(sub._nms, b'{"batch":1}', reply=sub._deliver)
+            while sub.pending_msgs != 2:
+                await asyncio.sleep(0.01)
+            draining = asyncio.create_task(nc.drain())
+            while not nc.is_draining:
+                await asyncio.sleep(0)
+            assert not draining.done()
+            (msg,) = await sub.fetch(1)
+            assert msg.subject == "buffer" and msg.data == b""
+            await draining
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_drain_after_fetch_discards_a_late_status_reply(self):
         for batch in (1, 10):
             nc = NATS()

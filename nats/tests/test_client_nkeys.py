@@ -72,6 +72,18 @@ def test_user_credentials_jwt_marker_after_preamble(tmp_path, credential_kind):
     assert NATS()._read_creds_user_jwt(credentials) == bytearray(b"synthetic-jwt")
 
 
+@pytest.mark.parametrize("kind", ["path", "raw"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_private_key_decorated_user_seed(tmp_path, kind, newline):
+    contents = newline.join(
+        ["-----BEGIN USER PRIVATE KEY-----", "synthetic-seed", "------END USER PRIVATE KEY------", ""]
+    )
+    path = tmp_path / "user.creds"
+    path.write_bytes(contents.encode())
+    creds = path if kind == "path" else RawCredentials(contents)
+    assert NATS()._read_creds_user_nkey(creds) == bytearray(b"synthetic-seed")
+
+
 class ClientNkeysAuthTest(NkeysServerTestCase):
     @async_test
     async def test_nkeys_connect(self):
@@ -170,6 +182,20 @@ class ClientNkeysAuthTest(NkeysServerTestCase):
 
 
 class ClientJWTAuthTest(TrustedServerTestCase):
+    @async_test
+    async def test_private_key_decorated_credentials_authenticate(self):
+        if not nkeys_installed:
+            pytest.skip("nkeys not installed")
+
+        with open(get_config_file("nkeys/foo-user.creds")) as f:
+            creds = RawCredentials(f.read().replace("USER NKEY SEED", "USER PRIVATE KEY"))
+        nc = NATS()
+        try:
+            await nc.connect(user_credentials=creds, allow_reconnect=False)
+            await nc.flush()
+        finally:
+            await nc.close()
+
     @async_test
     async def test_nkeys_jwt_creds_user_connect(self):
         if not nkeys_installed:

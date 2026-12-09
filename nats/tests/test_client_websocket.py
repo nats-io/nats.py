@@ -199,6 +199,41 @@ async def authenticated_proxy(upstream_port):
         await asyncio.gather(*connections, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["ws", "wss"])
+async def test_proxy_rejects_invalid_credentials(scheme):
+    if not aiohttp_installed:
+        pytest.skip("aiohttp not installed")
+
+    errors = []
+
+    async def record_error(error):
+        errors.append(error)
+
+    # Authentication is rejected before the proxy opens an upstream connection.
+    async with authenticated_proxy(upstream_port=1) as (proxy, accepted):
+        client = Client()
+        try:
+            with pytest.raises(NoServersError):
+                await asyncio.wait_for(
+                    client.connect(
+                        f"{scheme}://127.0.0.1:1",
+                        proxy=proxy,
+                        proxy_user="proxy-user",
+                        proxy_password="incorrect",
+                        max_reconnect_attempts=1,
+                        reconnect_time_wait=0,
+                        error_cb=record_error,
+                    ),
+                    timeout=5,
+                )
+            assert [error.status for error in errors] == [407, 407]
+            assert accepted == []
+        finally:
+            await asyncio.wait_for(client.close(), timeout=2)
+        assert client.is_closed
+
+
 async def check_proxy_reconnect(url, expected_request, tls=None):
     if not aiohttp_installed:
         pytest.skip("aiohttp not installed")

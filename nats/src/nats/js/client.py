@@ -776,6 +776,7 @@ class JetStreamContext(JetStreamManager):
             self._ccreq = ccreq
 
             # Heartbeat
+            self._stopped = False
             self._hbtask = None
             self._hbi = None
             if ccreq and ccreq.idle_heartbeat:
@@ -790,6 +791,16 @@ class JetStreamContext(JetStreamManager):
             self._fciseq = 0
             self._active: Optional[bool] = True
             self._fctask = None
+
+        def stop(self) -> None:
+            self._stopped = True
+            self.cancel_timers()
+
+        def cancel_timers(self) -> None:
+            if self._hbtask:
+                self._hbtask.cancel()
+            if self._fctask:
+                self._fctask.cancel()
 
         def track_sequences(self, reply: str) -> None:
             self._fciseq += 1
@@ -875,22 +886,26 @@ class JetStreamContext(JetStreamManager):
         async def reset_ordered_consumer(self, sseq: Optional[int]) -> bool:
             # FIXME: Handle AUTO_UNSUB called previously to this.
 
-            # Replace current subscription.
+            if self._stopped:
+                return False
+
+            # Keep the old SID registered until its UNSUB has been sent.
+            # A concurrent drain must be able to unsubscribe that same SID.
             osid = self._sub._id
+            await self._conn._send_unsubscribe(osid)
+            if self._stopped:
+                return False
+            if self._sub._id != osid:
+                # Another reset has already installed a replacement.
+                return True
+
             self._conn._remove_sub(osid)
             new_deliver = self._conn.new_inbox()
-
-            # Place new one.
             self._conn._sid += 1
             nsid = self._conn._sid
             self._conn._subs[nsid] = self._sub
             self._sub._id = nsid
             self._psub._id = nsid
-
-            # unsub
-            await self._conn._send_unsubscribe(osid)
-
-            # resub
             self._sub._subject = new_deliver
             await self._conn._send_subscribe(self._sub)
 
@@ -917,8 +932,14 @@ class JetStreamContext(JetStreamManager):
             return True
 
         async def recreate_consumer(self) -> None:
+            if self._stopped:
+                return
             try:
                 cinfo = await self._js._jsm.add_consumer(self._stream, config=self._ccreq, timeout=self._js._timeout)
+                if self._stopped:
+                    # Drain may have started while the creation request was in flight.
+                    await self._js._jsm.delete_consumer(self._stream, cinfo.name)
+                    return
                 self._psub._consumer = cinfo.name
             except Exception as err:
                 await self._conn._run_error_callback(err)
@@ -1008,18 +1029,18 @@ class JetStreamContext(JetStreamManager):
                         self._sub._jsi._fcr = None
             return msg
 
+        async def drain(self):
+            """Remove interest and wait for pending deliveries to finish."""
+            await self._sub.drain()
+
         async def unsubscribe(self, limit: int = 0):
             """
             Unsubscribes from a subscription, canceling any heartbeat and flow control tasks,
             and optionally limits the number of messages to process before unsubscribing.
             """
-            await super().unsubscribe(limit)
-
-            if self._sub._jsi._hbtask:
-                self._sub._jsi._hbtask.cancel()
-
-            if self._sub._jsi._fctask:
-                self._sub._jsi._fctask.cancel()
+            await self._sub.unsubscribe(limit)
+            if not self._sub._closed:
+                self._sub._jsi.cancel_timers()
 
     class PullSubscription:
         """

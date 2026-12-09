@@ -237,6 +237,8 @@ class Subscription:
         await self._drain()
 
     async def _drain(self) -> None:
+        if self._jsi:
+            self._jsi.stop()
         try:
             # Announce server that no longer want to receive more
             # messages in this sub and just process the ones remaining.
@@ -294,6 +296,8 @@ class Subscription:
         """
         Stops the subscription from processing new messages.
         """
+        if self._jsi:
+            self._jsi.stop()
         if self._wait_for_msgs_task and not self._wait_for_msgs_task.done():
             self._wait_for_msgs_task.cancel()
         if self._message_iterator:

@@ -3206,6 +3206,70 @@ async def test_ordered_subscribe_bind_rejects_durable_and_queue_before_side_effe
 
 class OrderedConsumerTest(SingleJetStreamServerTestCase):
     @async_test
+    async def test_drain_ordered_consumer_stops_recovery(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="DRAIN", subjects=["ordered.drain"])
+            sub = await js.subscribe("ordered.drain", ordered_consumer=True, idle_heartbeat=0.1)
+            consumer = sub._consumer
+            jsi = sub._sub._jsi
+            await js.publish("ordered.drain", b"pending")
+            while sub.pending_msgs == 0:
+                await asyncio.sleep(0.01)
+            draining = asyncio.create_task(sub.drain())
+            try:
+                # Keep drain waiting on the queued delivery across two missed heartbeats.
+                await asyncio.sleep(0.65)
+                assert not draining.done()
+                assert sub._consumer == consumer
+                assert (await sub.next_msg()).data == b"pending"
+                await draining
+                assert jsi._hbtask.done() and jsi._fctask.done()
+                assert sub._sub not in nc._subs.values()
+            finally:
+                draining.cancel()
+                await asyncio.gather(draining, return_exceptions=True)
+        finally:
+            await nc.close()
+
+    @async_test
+    async def test_drain_while_ordered_reset_is_unsubscribing(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="RESET", subjects=["ordered.reset"])
+            sub = await js.subscribe("ordered.reset", ordered_consumer=True)
+            original_sid = sub._sub._id
+            original_consumer = sub._consumer
+            send_unsubscribe = nc._send_unsubscribe
+            started = asyncio.Event()
+            resume = asyncio.Event()
+            drain_sids = []
+
+            async def hold_reset_unsubscribe(sid, limit=0):
+                if asyncio.current_task() is reset:
+                    started.set()
+                    await resume.wait()
+                else:
+                    drain_sids.append(sid)
+                await send_unsubscribe(sid, limit)
+
+            with mock.patch.object(nc, "_send_unsubscribe", side_effect=hold_reset_unsubscribe):
+                reset = asyncio.create_task(sub._sub._jsi.reset_ordered_consumer(1))
+                try:
+                    await started.wait()
+                    await sub.drain()
+                    assert drain_sids == [original_sid]
+                finally:
+                    resume.set()
+                    await reset
+            assert sub._consumer == original_consumer
+            assert sub._sub not in nc._subs.values()
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_ordered_consumer_reset_preserves_next_sequence(self):
         errors = []
 

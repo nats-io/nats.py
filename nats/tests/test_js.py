@@ -117,6 +117,32 @@ class APIDataClassTest(unittest.TestCase):
         assert updated.metadata == {"owner": "updated"}
         assert config.metadata == {"owner": "original"}
 
+    def test_parse_utc_iso_accepts_rfc3339_variants(self):
+        utc = datetime.timezone.utc
+        cases = {
+            "2026-08-28T05:27:00Z": datetime.datetime(2026, 8, 28, 5, 27, tzinfo=utc),
+            "2026-08-28T05:27:00.123": datetime.datetime(2026, 8, 28, 5, 27, 0, 123000, tzinfo=utc),
+            "2026-08-28T05:27:00.123-05:00": datetime.datetime(2026, 8, 28, 10, 27, 0, 123000, tzinfo=utc),
+            "2026-08-28T05:27:00.123456789+00:00": datetime.datetime(2026, 8, 28, 5, 27, 0, 123456, tzinfo=utc),
+            "2026-08-28T05:27:00.123456789Z": datetime.datetime(2026, 8, 28, 5, 27, 0, 123456, tzinfo=utc),
+            "2026-08-28T05:27:00+02:00": datetime.datetime(2026, 8, 28, 3, 27, tzinfo=utc),
+        }
+        for time_string, expected in cases.items():
+            with self.subTest(time_string=time_string):
+                parsed = nats.js.api.Base._parse_utc_iso(time_string)
+                assert parsed == expected
+                assert parsed.tzinfo is utc
+                # Formatting the parsed value must parse back to the same instant.
+                assert nats.js.api.Base._parse_utc_iso(nats.js.api.Base._to_utc_iso(parsed)) == expected
+
+    def test_consumer_config_opt_start_time_with_negative_offset(self):
+        config = nats.js.api.ConsumerConfig.from_response({"opt_start_time": "2026-08-28T05:27:00.123-05:00"})
+        assert config.opt_start_time == datetime.datetime(2026, 8, 28, 10, 27, 0, 123000, tzinfo=datetime.timezone.utc)
+
+    def test_cluster_info_leader_since_without_fraction(self):
+        info = nats.js.api.ClusterInfo.from_response({"leader": "peer-a", "leader_since": "2026-08-28T05:27:00Z"})
+        assert info.leader_since == datetime.datetime(2026, 8, 28, 5, 27, tzinfo=datetime.timezone.utc)
+
 
 class CallbackTest(unittest.TestCase):
     def setUp(self):
@@ -1620,6 +1646,53 @@ class PullSubscribeTest(SingleJetStreamServerTestCase):
             await msg.ack()
 
         await nc.close()
+
+    @async_long_test
+    async def test_fetch_limits_pending_queue_to_batch(self):
+        for queued, stale_status in ((2, False), (3, False), (3, True)):
+            with self.subTest(queued=queued, stale_status=stale_status):
+                nc = NATS()
+                await nc.connect()
+                try:
+                    js = nc.jetstream()
+                    stream = f"FETCH_LIMIT_{queued}_{int(stale_status)}"
+                    await js.add_stream(name=stream, subjects=[stream])
+                    sub = await js.pull_subscribe(
+                        stream, "batch-limit", stream=stream, config=nats.js.api.ConsumerConfig(max_deliver=1)
+                    )
+                    if stale_status:
+                        await nc.publish(sub._nms, json.dumps({"batch": 1, "no_wait": True}).encode(), sub._deliver)
+                        await nc.flush()
+                        for _ in range(100):
+                            if sub._sub.pending_msgs == 1:
+                                break
+                            await asyncio.sleep(0.01)
+                        self.assertEqual(sub._sub.pending_msgs, 1)
+
+                    for payload in (b"first", b"second", b"third"):
+                        await js.publish(stream, payload)
+                    await nc.publish(sub._nms, json.dumps({"batch": queued, "no_wait": True}).encode(), sub._deliver)
+                    await nc.flush()
+                    for _ in range(100):
+                        if sub._sub.pending_msgs == queued + int(stale_status):
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(sub._sub.pending_msgs, queued + int(stale_status))
+
+                    with mock.patch.object(nc, "publish", wraps=nc.publish) as publish:
+                        msgs = await sub.fetch(batch=2, timeout=1)
+                    self.assertEqual([msg.data for msg in msgs], [b"first", b"second"])
+                    publish.assert_not_called()
+                    self.assertEqual(sub._sub.pending_msgs, queued - 2)
+                    self.assertEqual(sub._sub.pending_bytes, len(b"third") if queued == 3 else 0)
+                    for msg in msgs:
+                        await msg.ack()
+
+                    msgs = await sub.fetch(batch=1, timeout=1)
+                    self.assertEqual([msg.data for msg in msgs], [b"third"])
+                    await msgs[0].ack()
+                finally:
+                    await nc.close()
 
     @async_long_test
     async def test_subscribe_filter_subjects(self):
@@ -3192,7 +3265,103 @@ async def test_ordered_subscribe_bind_rejects_durable_and_queue_before_side_effe
     assert vars(config) == original_config
 
 
+@pytest.mark.parametrize(
+    "policy,start_seq,start_time",
+    [
+        (nats.js.api.DeliverPolicy.ALL, None, None),
+        (nats.js.api.DeliverPolicy.LAST, None, None),
+        (nats.js.api.DeliverPolicy.NEW, None, None),
+        (nats.js.api.DeliverPolicy.LAST_PER_SUBJECT, None, None),
+        (nats.js.api.DeliverPolicy.BY_START_SEQUENCE, 42, None),
+        (nats.js.api.DeliverPolicy.BY_START_TIME, None, datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
+    ],
+)
+async def test_ordered_consumer_reset_preserves_initial_policy(policy, start_seq, start_time):
+    nc = NATS()
+    js = nc.jetstream()
+    sub = mock.Mock(_id=1)
+    psub = mock.Mock(_id=1)
+    config = nats.js.api.ConsumerConfig(
+        deliver_subject="original",
+        deliver_policy=policy,
+        opt_start_seq=start_seq,
+        opt_start_time=start_time,
+    )
+    jsi = js._JSI(js, nc, "TEST", True, psub, sub, config)
+    nc._subs[1] = sub
+    nc._sid = 1
+    recreated = asyncio.Event()
+
+    async def recreate():
+        recreated.set()
+
+    with mock.patch.multiple(nc, _send_unsubscribe=mock.AsyncMock(), _send_subscribe=mock.AsyncMock()):
+        with mock.patch.object(jsi, "recreate_consumer", new=recreate):
+            # Repeated resets before the first accepted message must not lose the policy.
+            for _ in range(2):
+                recreated.clear()
+                assert await jsi.reset_ordered_consumer(1)
+                await asyncio.wait_for(recreated.wait(), timeout=1)
+                assert config.deliver_subject != "original"
+                assert config.deliver_policy == policy
+                assert config.opt_start_seq == start_seq
+                assert config.opt_start_time == start_time
+
+            jsi._sseq = 50
+            recreated.clear()
+            assert await jsi.reset_ordered_consumer(51)
+            await asyncio.wait_for(recreated.wait(), timeout=1)
+            assert config.deliver_policy == nats.js.api.DeliverPolicy.BY_START_SEQUENCE
+            assert config.opt_start_seq == 51
+            assert config.opt_start_time is None
+
+
 class OrderedConsumerTest(SingleJetStreamServerTestCase):
+    @async_test
+    async def test_ordered_consumer_initial_policy_after_first_message_loss(self):
+        errors = []
+
+        async def error_handler(error):
+            errors.append(error)
+
+        nc = await nats.connect(error_cb=error_handler)
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="INITIAL_POLICY", subjects=["initial.*"], storage="memory")
+            for i in range(5):
+                await js.publish("initial.a", f"a-{i}".encode())
+                await js.publish("initial.b", f"b-{i}".encode())
+
+            original_build_message = nc._build_message
+            dropped = []
+
+            def drop_first_message(sid, subject, reply, data, headers):
+                if subject.startswith(b"initial.") and not dropped:
+                    dropped.append(data)
+                    return None
+                return original_build_message(sid, subject, reply, data, headers)
+
+            with mock.patch.object(nc, "_build_message", new=drop_first_message):
+                sub = await js.subscribe(
+                    "initial.*",
+                    ordered_consumer=True,
+                    deliver_policy=nats.js.api.DeliverPolicy.LAST_PER_SUBJECT,
+                    idle_heartbeat=0.3,
+                )
+                for expected in (b"a-4", b"b-4"):
+                    msg = await sub.next_msg(timeout=1)
+                    assert msg.data == expected
+
+                assert dropped == [b"a-4"]
+                with pytest.raises(nats.errors.TimeoutError):
+                    await sub.next_msg(timeout=0.1)
+
+                await js.publish("initial.a", b"new")
+                assert (await sub.next_msg(timeout=1)).data == b"new"
+                assert errors == []
+        finally:
+            await nc.close()
+
     @async_test
     async def test_ordered_consumer_reset_preserves_next_sequence(self):
         errors = []

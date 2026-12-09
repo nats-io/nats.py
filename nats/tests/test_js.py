@@ -2478,7 +2478,7 @@ class SubscribeTest(SingleJetStreamServerTestCase):
             await js.add_stream(name="BIND", subjects=["bind.*"])
             for pull in (True, False):
                 name = "PULL" if pull else "PUSH"
-                config = api.ConsumerConfig(durable_name=name, filter_subject="bind.one")
+                config = nats.js.api.ConsumerConfig(durable_name=name, filter_subject="bind.one")
                 if not pull:
                     config.deliver_subject = nc.new_inbox()
                 await js.add_consumer("BIND", config=config)

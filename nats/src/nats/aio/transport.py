@@ -15,6 +15,10 @@ except ImportError:
 
 from nats.errors import ProtocolError
 
+# Default max size of a WebSocket frame. The deflate window is 32 KiB, so larger
+# frames gain little compression.
+WS_MAX_FRAME_SIZE = 64 * 1024
+
 
 class Transport(abc.ABC):
     @abc.abstractmethod
@@ -199,7 +203,12 @@ class TcpTransport(Transport):
 
 
 class WebSocketTransport(Transport):
-    def __init__(self, ws_headers: Optional[Dict[str, List[str]]] = None):
+    def __init__(
+        self,
+        ws_headers: Optional[Dict[str, List[str]]] = None,
+        ws_compression: bool = False,
+        max_frame_size: int = WS_MAX_FRAME_SIZE,
+    ):
         if not aiohttp:
             raise ImportError("Could not import aiohttp transport, please install it with `pip install aiohttp`")
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -208,11 +217,23 @@ class WebSocketTransport(Transport):
         self._close_task = asyncio.Future()
         self._using_tls: Optional[bool] = None
         self._ws_headers = ws_headers
+        # zlib window bits offered for permessage-deflate; 0 disables it. Not configurable:
+        # nats-server always negotiates the full 15-bit window.
+        self._ws_compress = 15 if ws_compression else 0
+        # The client lowers this to the server's max_payload: the server rejects a
+        # compressed frame that inflates beyond it.
+        self.max_frame_size = max_frame_size
 
     async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):
         headers = self._get_custom_headers()
         # for websocket library, the uri must contain the scheme already
-        self._ws = await self._client.ws_connect(uri.geturl(), timeout=connect_timeout, headers=headers, max_msg_size=0)
+        self._ws = await self._client.ws_connect(
+            uri.geturl(),
+            timeout=connect_timeout,
+            headers=headers,
+            max_msg_size=0,
+            compress=self._ws_compress,
+        )
         self._using_tls = False
 
     async def connect_tls(
@@ -234,6 +255,7 @@ class WebSocketTransport(Transport):
             timeout=connect_timeout,
             headers=headers,
             max_msg_size=0,
+            compress=self._ws_compress,
         )
         self._using_tls = True
 
@@ -241,8 +263,11 @@ class WebSocketTransport(Transport):
         self._pending.put_nowait(payload)
 
     def writelines(self, payload):
-        for message in payload:
-            self.write(message)
+        # Send the commands as a byte stream in frames of max_frame_size. The server
+        # parses frames as one stream, so a command may span frames.
+        data = b"".join(payload)
+        for i in range(0, len(data), self.max_frame_size):
+            self.write(data[i : i + self.max_frame_size])
 
     async def read(self, buffer_size: int):
         return await self.readline()

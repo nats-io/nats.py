@@ -1133,4 +1133,15 @@ class ObjectInfo(Base):
     @classmethod
     def from_response(cls, resp: Dict[str, Any]):
         cls._convert(resp, "options", ObjectMetaOptions)
-        return super().from_response(resp)
+        info = super().from_response(resp)
+        if info.headers:
+            # Keep the scalar view used by Python callers for single values.
+            info.headers = {k: v[0] if isinstance(v, list) and len(v) == 1 else v for k, v in info.headers.items()}
+        return info
+
+    def as_dict(self) -> Dict[str, object]:
+        result = super().as_dict()
+        if self.headers is not None:
+            # Object metadata uses NATS header arrays even for a single value (ADR-20).
+            result["headers"] = {k: [v] if isinstance(v, str) else v for k, v in self.headers.items()}
+        return result

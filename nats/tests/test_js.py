@@ -117,6 +117,32 @@ class APIDataClassTest(unittest.TestCase):
         assert updated.metadata == {"owner": "updated"}
         assert config.metadata == {"owner": "original"}
 
+    def test_parse_utc_iso_accepts_rfc3339_variants(self):
+        utc = datetime.timezone.utc
+        cases = {
+            "2026-08-28T05:27:00Z": datetime.datetime(2026, 8, 28, 5, 27, tzinfo=utc),
+            "2026-08-28T05:27:00.123": datetime.datetime(2026, 8, 28, 5, 27, 0, 123000, tzinfo=utc),
+            "2026-08-28T05:27:00.123-05:00": datetime.datetime(2026, 8, 28, 10, 27, 0, 123000, tzinfo=utc),
+            "2026-08-28T05:27:00.123456789+00:00": datetime.datetime(2026, 8, 28, 5, 27, 0, 123456, tzinfo=utc),
+            "2026-08-28T05:27:00.123456789Z": datetime.datetime(2026, 8, 28, 5, 27, 0, 123456, tzinfo=utc),
+            "2026-08-28T05:27:00+02:00": datetime.datetime(2026, 8, 28, 3, 27, tzinfo=utc),
+        }
+        for time_string, expected in cases.items():
+            with self.subTest(time_string=time_string):
+                parsed = nats.js.api.Base._parse_utc_iso(time_string)
+                assert parsed == expected
+                assert parsed.tzinfo is utc
+                # Formatting the parsed value must parse back to the same instant.
+                assert nats.js.api.Base._parse_utc_iso(nats.js.api.Base._to_utc_iso(parsed)) == expected
+
+    def test_consumer_config_opt_start_time_with_negative_offset(self):
+        config = nats.js.api.ConsumerConfig.from_response({"opt_start_time": "2026-08-28T05:27:00.123-05:00"})
+        assert config.opt_start_time == datetime.datetime(2026, 8, 28, 10, 27, 0, 123000, tzinfo=datetime.timezone.utc)
+
+    def test_cluster_info_leader_since_without_fraction(self):
+        info = nats.js.api.ClusterInfo.from_response({"leader": "peer-a", "leader_since": "2026-08-28T05:27:00Z"})
+        assert info.leader_since == datetime.datetime(2026, 8, 28, 5, 27, tzinfo=datetime.timezone.utc)
+
 
 class CallbackTest(unittest.TestCase):
     def setUp(self):

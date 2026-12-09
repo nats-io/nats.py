@@ -885,6 +885,12 @@ class PullConsumer(Consumer):
             return PullMessageBatch(
                 subscription=subscription, batch_size=batch, jetstream=jetstream, max_wait=max_wait, heartbeat=heartbeat
             )
-        except (Exception, asyncio.CancelledError):
-            await subscription.unsubscribe()
+        except (Exception, asyncio.CancelledError) as setup_error:
+            try:
+                await subscription.unsubscribe()
+            except Exception as cleanup_error:
+                # No caller owns this inbox. Do not replay it on reconnect
+                # if the transport also failed while sending UNSUB.
+                subscription._close_local(immediate=True)
+                raise setup_error from cleanup_error
             raise

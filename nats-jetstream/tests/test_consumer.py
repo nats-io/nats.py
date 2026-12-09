@@ -1274,3 +1274,25 @@ async def test_failed_fetch_setup_releases_inbox(jetstream, client, monkeypatch,
         with pytest.raises(asyncio.CancelledError if failure == "cancel" else OSError):
             await task
     assert set(client._subscriptions) == subscriptions
+
+
+async def test_fetch_preserves_publish_error_if_unsubscribe_also_fails(jetstream, client, monkeypatch):
+    stream = await jetstream.create_stream(name="SETUP", subjects=["setup"])
+    consumer = await stream.create_consumer(name="reader")
+    subscriptions = set(client._subscriptions)
+    write = client._connection.write
+
+    async def fail_publish(*args, **kwargs):
+        raise OSError("publish failed")
+
+    async def fail_unsubscribe(command):
+        if command.startswith(b"UNSUB "):
+            raise ConnectionError("unsubscribe failed")
+        await write(command)
+
+    monkeypatch.setattr(client, "publish", fail_publish)
+    monkeypatch.setattr(client._connection, "write", fail_unsubscribe)
+    with pytest.raises(OSError, match="publish failed") as exc:
+        await consumer.fetch(max_messages=1, max_wait=1)
+    assert isinstance(exc.value.__cause__, ConnectionError)
+    assert set(client._subscriptions) == subscriptions

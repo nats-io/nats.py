@@ -3206,6 +3206,34 @@ async def test_ordered_subscribe_bind_rejects_durable_and_queue_before_side_effe
 
 class OrderedConsumerTest(SingleJetStreamServerTestCase):
     @async_test
+    async def test_drain_ordered_consumer_stops_recovery(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="DRAIN", subjects=["ordered.drain"])
+            sub = await js.subscribe("ordered.drain", ordered_consumer=True, idle_heartbeat=0.1)
+            consumer = sub._consumer
+            jsi = sub._sub._jsi
+            await js.publish("ordered.drain", b"pending")
+            while sub.pending_msgs == 0:
+                await asyncio.sleep(0.01)
+            draining = asyncio.create_task(sub.drain())
+            try:
+                # Keep drain waiting on the queued delivery across two missed heartbeats.
+                await asyncio.sleep(0.65)
+                assert not draining.done()
+                assert sub._consumer == consumer
+                assert (await sub.next_msg()).data == b"pending"
+                await draining
+                assert jsi._hbtask.done() and jsi._fctask.done()
+                assert sub._sub not in nc._subs.values()
+            finally:
+                draining.cancel()
+                await asyncio.gather(draining, return_exceptions=True)
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_ordered_consumer_reset_preserves_next_sequence(self):
         errors = []
 

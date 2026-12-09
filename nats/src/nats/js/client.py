@@ -693,6 +693,7 @@ class JetStreamContext(JetStreamManager):
             pending_msgs_limit=pending_msgs_limit,
             pending_bytes_limit=pending_bytes_limit,
         )
+        sub._pull_inbox = True
         consumer_name = None
         # In nats.py v2.7.0 changing the first arg to be 'consumer' instead of 'durable',
         # but continue to support for backwards compatibility.
@@ -1248,7 +1249,7 @@ class JetStreamContext(JetStreamManager):
             while not queue.empty():
                 try:
                     msg = queue.get_nowait()
-                    queue.task_done()
+                    self._sub._finish_msg(msg)
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:
@@ -1354,7 +1355,7 @@ class JetStreamContext(JetStreamManager):
             while needed > 0 and not queue.empty():
                 try:
                     msg = queue.get_nowait()
-                    queue.task_done()
+                    self._sub._finish_msg(msg)
                     self._sub._pending_size -= len(msg.data)
                     status = JetStreamContext.is_status_msg(msg)
                     if status:

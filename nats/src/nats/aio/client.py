@@ -2156,6 +2156,10 @@ class Client:
                     )
                     return
                 sub._pending_queue.put_nowait(msg)
+                if sub._is_pull_status(msg):
+                    # Fetch still consumes the status, but drain need only wait
+                    # for messages that can actually be delivered to a caller.
+                    sub._pending_queue.task_done()
             except asyncio.QueueFull:
                 sub._pending_size -= len(msg.data)
                 await self._run_error_callback(

@@ -2300,6 +2300,12 @@ class Client:
         assert self._current_server, "must be called only from Client.connect"
         self._status = Client.CONNECTING
 
+        # Pings from the previous connection will never be answered. Reset
+        # before the handshake so that a flush buffered while connecting
+        # still gets its PONG once the pending buffer is written.
+        self._pongs = []
+        self._pings_outstanding = 0
+
         # Check whether to reuse the original hostname for an implicit route.
         hostname = None
         if "tls_hostname" in self.options:
@@ -2426,8 +2432,6 @@ class Client:
             self._status = Client.CONNECTED
 
         self._reading_task = asyncio.get_running_loop().create_task(self._read_loop())
-        self._pongs = []
-        self._pings_outstanding = 0
         self._ping_interval_task = asyncio.get_running_loop().create_task(self._ping_interval())
 
         # Task for kicking the flusher queue
@@ -2438,8 +2442,7 @@ class Client:
         if future is None:
             future = asyncio.Future()
         self._pongs.append(future)
-        self._transport.write(PING_PROTO)
-        self._pending_data_size += len(PING_PROTO)
+        await self._send_command(PING_PROTO)
         await self._flush_pending()
 
     async def _flusher(self) -> None:

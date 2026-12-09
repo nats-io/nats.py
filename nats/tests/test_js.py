@@ -5492,6 +5492,51 @@ class ObjectStoreTest(SingleJetStreamServerTestCase):
         await nc.close()
 
     @async_test
+    async def test_concurrent_renames_to_same_destination(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            obs = await js.create_object_store("RENAME_RACE")
+            await obs.put("deleted", b"previous")
+            await obs.delete("deleted")
+
+            for destination in ("unused", "deleted"):
+                with self.subTest(destination=destination):
+                    sources = ("first-" + destination, "second-" + destination)
+                    for source in sources:
+                        await obs.put(source, source.encode())
+
+                    # Hold the first publish until both renames have checked the destination.
+                    both_ready = asyncio.Event()
+                    publish = js.publish
+                    arrivals = 0
+
+                    async def publish_together(*args, **kwargs):
+                        nonlocal arrivals
+                        arrivals += 1
+                        if arrivals == 2:
+                            both_ready.set()
+                        await asyncio.wait_for(both_ready.wait(), timeout=5)
+                        return await publish(*args, **kwargs)
+
+                    with mock.patch.object(js, "publish", publish_together):
+                        results = await asyncio.gather(
+                            *(obs.update_meta(source, nats.js.api.ObjectMeta(name=destination)) for source in sources),
+                            return_exceptions=True,
+                        )
+
+                    assert results.count(None) == 1
+                    winner = results.index(None)
+                    loser = 1 - winner
+                    assert isinstance(results[loser], ObjectAlreadyExists)
+                    assert (await obs.get(destination)).data == sources[winner].encode()
+                    assert (await obs.get(sources[loser])).data == sources[loser].encode()
+                    with pytest.raises(ObjectNotFoundError):
+                        await obs.get_info(sources[winner])
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_object_list(self):
         errors = []
 

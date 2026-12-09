@@ -20,11 +20,12 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import nats.errors
 from nats.js import api
 from nats.js.errors import (
+    APIError,
     BadObjectMetaError,
     DigestMismatchError,
     LinkIsABucketError,
@@ -138,11 +139,15 @@ class ObjectStore:
         """
         get_info will retrieve the current information for the object.
         """
-        obj = name
+        info, _ = await self._get_info_with_sequence(name)
+        if not show_deleted and info.deleted:
+            raise ObjectNotFoundError
+        return info
 
+    async def _get_info_with_sequence(self, name: str) -> Tuple[api.ObjectInfo, Optional[int]]:
         meta = OBJ_META_PRE_TEMPLATE.format(
             bucket=self._name,
-            obj=base64.urlsafe_b64encode(bytes(obj, "utf-8")).decode(),
+            obj=base64.urlsafe_b64encode(bytes(name, "utf-8")).decode(),
         )
         stream = OBJ_STREAM_TEMPLATE.format(bucket=self._name)
 
@@ -161,13 +166,10 @@ class ObjectStore:
         except Exception as e:
             raise BadObjectMetaError from e
 
-        if (not show_deleted) and info.deleted:
-            raise ObjectNotFoundError
-
         # TODO: Uncomment below when time is added to RawStreamMsg.
         # info.mtime = m.time
 
-        return info
+        return info, msg.seq
 
     async def get(
         self,
@@ -391,15 +393,19 @@ class ObjectStore:
         except ObjectNotFoundError:
             raise ObjectDeletedError
 
-        # Can rename only to a name that is unused or whose object has been deleted.
+        headers = {api.Header.ROLLUP: MSG_ROLLUP_SUBJECT}
         if name != meta.name:
-            einfo: Optional[api.ObjectInfo] = None
             try:
-                einfo = await self.get_info(meta.name, show_deleted=True)
+                destination, sequence = await self._get_info_with_sequence(meta.name)
             except ObjectNotFoundError:
-                pass
-            if einfo is not None and not einfo.deleted:
-                raise ObjectAlreadyExists
+                sequence = 0
+            else:
+                if not destination.deleted:
+                    raise ObjectAlreadyExists
+                if sequence is None:
+                    raise BadObjectMetaError
+            # Claim the destination only if it is still unused or has the same delete marker.
+            headers[api.Header.EXPECTED_LAST_SUBJECT_SEQUENCE] = str(sequence)
 
         info.name = meta.name
         info.description = meta.description
@@ -415,10 +421,12 @@ class ObjectStore:
             await self._js.publish(
                 meta_subj,
                 json.dumps(info.as_dict()).encode(),
-                headers={api.Header.ROLLUP: MSG_ROLLUP_SUBJECT},
+                headers=headers,
             )
-        except Exception as err:
-            raise err
+        except APIError as err:
+            if name != meta.name and err.err_code in (10071, 10164):
+                raise ObjectAlreadyExists from err
+            raise
 
         # If the name changed, the meta now lives under the new name, so purge the old name's meta.
         if name != meta.name:

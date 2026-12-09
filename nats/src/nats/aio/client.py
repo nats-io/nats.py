@@ -735,29 +735,25 @@ class Client:
     def _read_creds_user_nkey(self, creds: str | UserString | Path) -> bytearray:
         def get_user_seed(f):
             for line in f:
-                # Detect line where the NKEY would start and end,
-                # then seek and read into a fixed bytearray that
-                # can be wiped.
-                if b"BEGIN USER NKEY SEED" in line:
-                    nkey_start_pos = f.tell()
-                    try:
-                        next(f)
-                    except StopIteration:
-                        raise ErrInvalidUserCredentials
-                    nkey_end_pos = f.tell()
-                    nkey_size = nkey_end_pos - nkey_start_pos - 1
-                    f.seek(nkey_start_pos)
-
-                    # Only gather enough bytes for the user seed
-                    # into the pre allocated bytearray.
-                    user_seed = bytearray(nkey_size)
-                    f.readinto(user_seed)  # type: ignore[attr-defined]
-                    return user_seed
+                if b"BEGIN USER NKEY SEED" in line or b"BEGIN USER PRIVATE KEY" in line:
+                    # Collect the seed directly into mutable storage.
+                    seed = bytearray()
+                    char = bytearray(1)
+                    while f.readinto(char):
+                        if char == b"\n":
+                            if seed.endswith(b"\r"):
+                                seed.pop()
+                            return seed
+                        seed.append(char[0])
+                    if seed:
+                        return seed
+                    break
+            raise ErrInvalidUserCredentials
 
         if isinstance(creds, UserString):
             return get_user_seed(BytesIO(creds.data.encode()))
 
-        with open(creds, "rb", buffering=0) as f:
+        with open(creds, "rb") as f:
             return get_user_seed(f)
 
     def _read_creds_user_jwt(self, creds: str | RawCredentials | Path):

@@ -889,25 +889,23 @@ class JetStreamContext(JetStreamManager):
             if self._stopped:
                 return False
 
-            # Replace current subscription.
+            # Keep the old SID registered until its UNSUB has been sent.
+            # A concurrent drain must be able to unsubscribe that same SID.
             osid = self._sub._id
+            await self._conn._send_unsubscribe(osid)
+            if self._stopped:
+                return False
+            if self._sub._id != osid:
+                # Another reset has already installed a replacement.
+                return True
+
             self._conn._remove_sub(osid)
             new_deliver = self._conn.new_inbox()
-
-            # Place new one.
             self._conn._sid += 1
             nsid = self._conn._sid
             self._conn._subs[nsid] = self._sub
             self._sub._id = nsid
             self._psub._id = nsid
-
-            # unsub
-            await self._conn._send_unsubscribe(osid)
-
-            if self._stopped:
-                return False
-
-            # resub
             self._sub._subject = new_deliver
             await self._conn._send_subscribe(self._sub)
 

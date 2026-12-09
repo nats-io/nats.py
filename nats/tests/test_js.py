@@ -5130,6 +5130,30 @@ async def test_object_get_preserves_link_destination(link_depth, output):
 
 class ObjectStoreTest(SingleJetStreamServerTestCase):
     @async_test
+    async def test_object_header_wire_format(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            store = await js.create_object_store(bucket="headers")
+            meta = api.ObjectMeta(name="file", headers={"Type": "image/jpeg", "Tag": ["one", "two"]})
+            await store.put("file", b"image", meta=meta)
+
+            async def stored_headers():
+                subject = "$O.headers.M." + base64.urlsafe_b64encode(b"file").decode()
+                raw = await js.get_last_msg("OBJ_headers", subject)
+                return json.loads(raw.data)["headers"]
+
+            assert await stored_headers() == {"Type": ["image/jpeg"], "Tag": ["one", "two"]}
+            assert (await store.get_info("file")).headers == meta.headers
+            await store.update_meta("file", api.ObjectMeta(name="file", headers={"Type": "image/png"}))
+            assert await stored_headers() == {"Type": ["image/png"]}
+            with pytest.raises(TypeError):
+                await store.put("invalid", b"image", meta=api.ObjectMeta(headers={"Tag": {"nested": "value"}}))
+            assert (await store.get("file")).data == b"image"
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_object_basics(self):
         errors = []
 

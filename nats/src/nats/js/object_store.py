@@ -51,6 +51,16 @@ OBJ_DIGEST_TYPE = "SHA-256="
 OBJ_DIGEST_TEMPLATE = OBJ_DIGEST_TYPE + "{digest}"
 
 
+def _validate_object_headers(headers: Optional[dict]) -> None:
+    if headers is None:
+        return
+    for name, value in headers.items():
+        if not isinstance(name, str) or not (
+            isinstance(value, str) or isinstance(value, list) and all(isinstance(item, str) for item in value)
+        ):
+            raise TypeError("object headers require string names and string or list-of-string values")
+
+
 class ObjectStore:
     """
     ObjectStore uses the JetStream ObjectStore functionality.
@@ -259,6 +269,7 @@ class ObjectStore:
         elif len(name) > 0:
             meta.name = name
 
+        _validate_object_headers(meta.headers)
         if meta.options is None:
             meta.options = api.ObjectMetaOptions(
                 max_chunk_size=OBJ_DEFAULT_CHUNK_SIZE,
@@ -399,6 +410,7 @@ class ObjectStore:
 
         info.name = meta.name
         info.description = meta.description
+        _validate_object_headers(meta.headers)
         info.headers = meta.headers
 
         # Prepare the meta message.

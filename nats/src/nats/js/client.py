@@ -904,9 +904,11 @@ class JetStreamContext(JetStreamManager):
             # Reset consumer request for starting policy.
             config = self._ccreq
             config.deliver_subject = new_deliver
-            config.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
-            config.opt_start_seq = sseq
-            config.opt_start_time = None
+            # Until a message is accepted, retain the initial delivery policy.
+            if self._sseq != 0:
+                config.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
+                config.opt_start_seq = sseq
+                config.opt_start_time = None
             self._ccreq = config
 
             # Handle the creation of new consumer in a background task
@@ -981,6 +983,14 @@ class JetStreamContext(JetStreamManager):
             self._sub._received = value
 
         @property
+        def _closed(self):
+            return self._sub._closed
+
+        @_closed.setter
+        def _closed(self, value):
+            self._sub._closed = value
+
+        @property
         def _pending_size(self):
             return self._sub._pending_size
 
@@ -1013,7 +1023,9 @@ class JetStreamContext(JetStreamManager):
             Unsubscribes from a subscription, canceling any heartbeat and flow control tasks,
             and optionally limits the number of messages to process before unsubscribing.
             """
-            await super().unsubscribe(limit)
+            # The callback task belongs to the underlying subscription, so its
+            # closed state must change together with cancellation.
+            await self._sub.unsubscribe(limit)
 
             if self._sub._jsi._hbtask:
                 self._sub._jsi._hbtask.cancel()
@@ -1136,27 +1148,14 @@ class JetStreamContext(JetStreamManager):
             if connection_lost.done() and not self._nc.is_closed:
                 raise FetchDisconnectedError
 
-            interrupted = False
-
-            def interrupt(_: asyncio.Future[None]) -> None:
-                # Unblock the in-flight next_msg calls the same way Client._close
-                # does. A call that already took a message still returns it.
-                nonlocal interrupted
-                interrupted = True
-                for fut in list(self._sub._pending_next_msgs_calls.values()):
-                    fut.cancel()
-
-            connection_lost.add_done_callback(interrupt)
             try:
-                return await self._sub.next_msg(timeout=timeout)
+                return await self._sub._next_msg(timeout, connection_lost)
             except asyncio.CancelledError:
                 task = asyncio.current_task()
-                if not interrupted or (hasattr(task, "cancelling") and task.cancelling()):
+                if not connection_lost.done() or (hasattr(task, "cancelling") and task.cancelling()):
                     # Cancelled by the caller, not by the disconnect.
                     raise
                 raise FetchDisconnectedError
-            finally:
-                connection_lost.remove_done_callback(interrupt)
 
         async def fetch(
             self,

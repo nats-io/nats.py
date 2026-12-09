@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import base64
 import ssl
 from typing import Dict, List, Optional, Union
 from urllib.parse import ParseResult
@@ -199,10 +200,21 @@ class TcpTransport(Transport):
 
 
 class WebSocketTransport(Transport):
-    def __init__(self, ws_headers: Optional[Dict[str, List[str]]] = None):
+    def __init__(
+        self,
+        ws_headers: Optional[Dict[str, List[str]]] = None,
+        proxy: Optional[str] = None,
+        proxy_user: Optional[str] = None,
+        proxy_password: Optional[str] = None,
+    ):
         if not aiohttp:
             raise ImportError("Could not import aiohttp transport, please install it with `pip install aiohttp`")
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
+        self._proxy = proxy
+        self._proxy_authorization = None
+        if proxy_user is not None and proxy_password is not None:
+            credentials = f"{proxy_user}:{proxy_password}".encode("latin-1")
+            self._proxy_authorization = "Basic " + base64.b64encode(credentials).decode("ascii")
         self._client: aiohttp.ClientSession = aiohttp.ClientSession()
         self._pending = asyncio.Queue()
         self._close_task = asyncio.Future()
@@ -212,7 +224,16 @@ class WebSocketTransport(Transport):
     async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):
         headers = self._get_custom_headers()
         # for websocket library, the uri must contain the scheme already
-        self._ws = await self._client.ws_connect(uri.geturl(), timeout=connect_timeout, headers=headers, max_msg_size=0)
+        self._ws = await self._client.ws_connect(
+            uri.geturl(),
+            timeout=connect_timeout,
+            headers=headers,
+            max_msg_size=0,
+            proxy=self._proxy,
+            # For a plain WS upgrade aiohttp moves Authorization from the proxy
+            # request into the outgoing request as Proxy-Authorization.
+            proxy_headers={"Authorization": self._proxy_authorization} if self._proxy_authorization else None,
+        )
         self._using_tls = False
 
     async def connect_tls(
@@ -234,6 +255,8 @@ class WebSocketTransport(Transport):
             timeout=connect_timeout,
             headers=headers,
             max_msg_size=0,
+            proxy=self._proxy,
+            proxy_headers={"Proxy-Authorization": self._proxy_authorization} if self._proxy_authorization else None,
         )
         self._using_tls = True
 

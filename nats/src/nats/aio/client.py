@@ -454,6 +454,9 @@ class Client:
         reconnect_to_server_handler: Optional[ReconnectToServerHandler] = None,
         lame_duck_mode_cb: Optional[Callback] = None,
         skip_subject_validation: bool = False,
+        proxy: Optional[str] = None,
+        proxy_user: Optional[str] = None,
+        proxy_password: Optional[str] = None,
     ) -> None:
         """
         Establishes a connection to NATS.
@@ -470,6 +473,9 @@ class Client:
             reply subjects and queue groups on publish, subscribe and request.
             Not recommended: the performance gain is minimal and it removes the
             protection against CRLF injection into the protocol stream.
+        :param proxy: Proxy URL for WebSocket connections (e.g., 'http://proxy.example.com:8080')
+        :param proxy_user: Username for proxy authentication when credentials are omitted from the proxy URL.
+        :param proxy_password: Password for proxy authentication
 
         Connecting setting all callbacks::
 
@@ -548,6 +554,15 @@ class Client:
 
         """
 
+        if (proxy_user is None) != (proxy_password is None):
+            raise ValueError("proxy_user and proxy_password must be provided together")
+        if proxy_user is not None and ":" in proxy_user:
+            raise ValueError("proxy_user cannot contain a colon")
+        if proxy is None and proxy_user is not None:
+            raise ValueError("proxy authentication requires a proxy URL")
+        if proxy and proxy_user is not None and urlparse(proxy).username is not None:
+            raise ValueError("provide proxy credentials either in the URL or as separate options")
+
         for cb in [
             error_cb,
             disconnected_cb,
@@ -601,6 +616,9 @@ class Client:
         self.options["ws_connection_headers"] = ws_connection_headers
         self.options["skip_subject_validation"] = skip_subject_validation
         self._skip_subject_validation = skip_subject_validation
+        self.options["proxy"] = proxy
+        self.options["proxy_user"] = proxy_user
+        self.options["proxy_password"] = proxy_password
 
         if tls:
             self.options["tls"] = tls
@@ -1576,7 +1594,12 @@ class Client:
         self._transport_encrypted = False
         websocket = s.uri.scheme in ("ws", "wss")
         if websocket:
-            self._transport = WebSocketTransport(ws_headers=self.options["ws_connection_headers"])
+            self._transport = WebSocketTransport(
+                ws_headers=self.options["ws_connection_headers"],
+                proxy=self.options.get("proxy"),
+                proxy_user=self.options.get("proxy_user"),
+                proxy_password=self.options.get("proxy_password"),
+            )
         else:
             self._transport = TcpTransport()
         if websocket and self._tls_required:

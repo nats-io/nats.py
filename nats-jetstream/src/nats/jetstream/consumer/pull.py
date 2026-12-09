@@ -212,8 +212,10 @@ class PullMessageBatch(MessageBatch):
                     # next() returns this message without advancing the batch again.
                     # A failed unsubscribe must not cost the caller the message.
                     self._terminated = True
-                    with contextlib.suppress(Exception):
+                    try:
                         await self._subscription.unsubscribe()
+                    except Exception:
+                        self._subscription._close_local(immediate=True)
                 return js_msg
         except (StopAsyncIteration, asyncio.TimeoutError):
             if not self._terminated:

@@ -265,6 +265,29 @@ async def test_consumer_next_releases_reply_subscription(jetstream: JetStream, c
 
 
 @pytest.mark.asyncio
+async def test_consumer_fetch_releases_inbox_when_unsubscribe_fails(jetstream: JetStream, client: Client, monkeypatch):
+    stream = await jetstream.create_stream(name="cleanup_failure", subjects=["cleanup"])
+    consumer = await stream.create_consumer(name="fetch", ack_policy="explicit")
+    await jetstream.publish("cleanup", b"final")
+    subscriptions = set(client._subscriptions)
+    batch = await consumer.fetch(max_messages=1, max_wait=1)
+    write = client._connection.write
+
+    async def fail_unsubscribe(data: bytes):
+        if data.startswith(b"UNSUB "):
+            raise ConnectionError("UNSUB write failed")
+        await write(data)
+
+    with monkeypatch.context() as transport:
+        transport.setattr(client._connection, "write", fail_unsubscribe)
+        msg = await anext(batch)
+    assert msg.data == b"final"
+    assert set(client._subscriptions) == subscriptions
+    assert await anext(batch, None) is None
+    await msg.double_ack()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("nowait", [False, True])
 async def test_consumer_fetch_releases_inbox_on_last_message(jetstream: JetStream, client: Client, nowait: bool):
     stream = await jetstream.create_stream(name="test_fetch_cleanup", subjects=["FETCH_CLEANUP"])

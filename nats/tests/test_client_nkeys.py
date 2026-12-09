@@ -84,6 +84,18 @@ def test_private_key_decorated_user_seed(tmp_path, kind, newline):
     assert NATS()._read_creds_user_nkey(creds) == bytearray(b"synthetic-seed")
 
 
+@pytest.mark.parametrize("kind", ["path", "raw"])
+@pytest.mark.parametrize(
+    "contents", ["-----BEGIN NATS USER JWT-----\nsynthetic-jwt\n", "-----BEGIN USER PRIVATE KEY-----\n"]
+)
+def test_user_credentials_without_seed(tmp_path, kind, contents):
+    path = tmp_path / "user.creds"
+    path.write_bytes(contents.encode())
+    creds = path if kind == "path" else RawCredentials(contents)
+    with pytest.raises(InvalidUserCredentialsError):
+        NATS()._read_creds_user_nkey(creds)
+
+
 class ClientNkeysAuthTest(NkeysServerTestCase):
     @async_test
     async def test_nkeys_connect(self):

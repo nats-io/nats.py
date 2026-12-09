@@ -736,18 +736,24 @@ class Client:
         def get_user_seed(f):
             for line in f:
                 if b"BEGIN USER NKEY SEED" in line or b"BEGIN USER PRIVATE KEY" in line:
-                    seed = bytearray(f.readline())
-                    if not seed:
-                        raise ErrInvalidUserCredentials
-                    while seed and seed[-1] in b"\r\n":
-                        seed.pop()
-                    return seed
+                    # Collect the seed directly into mutable storage.
+                    seed = bytearray()
+                    char = bytearray(1)
+                    while f.readinto(char):
+                        if char == b"\n":
+                            if seed.endswith(b"\r"):
+                                seed.pop()
+                            return seed
+                        seed.append(char[0])
+                    if seed:
+                        return seed
+                    break
             raise ErrInvalidUserCredentials
 
         if isinstance(creds, UserString):
             return get_user_seed(BytesIO(creds.data.encode()))
 
-        with open(creds, "rb", buffering=0) as f:
+        with open(creds, "rb") as f:
             return get_user_seed(f)
 
     def _read_creds_user_jwt(self, creds: str | RawCredentials | Path):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -30,6 +31,10 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Consecutive missed heartbeat windows before a stream is considered dead. One
+# miss can be a lost batch; a second means nothing is answering.
+_MAX_MISSED_HEARTBEATS = 2
 
 
 def _message_size(msg: ClientMessage) -> int:
@@ -73,7 +78,8 @@ class PullMessageBatch(MessageBatch):
         self._jetstream = jetstream
         self._terminated = False
         self._error = None
-        self._deadline = time.time() + max_wait if max_wait is not None else None
+        # ADR-37: allow replies still in transit to arrive after server expiry.
+        self._deadline = time.time() + max_wait + 1.0 if max_wait is not None else None
         self._heartbeat = heartbeat
         self._heartbeat_deadline = time.time() + (heartbeat * 2) if heartbeat is not None else None
         self._heartbeat_paused = False
@@ -233,6 +239,7 @@ class PullMessageStream(MessageStream):
     _heartbeat_deadline: float | None
     _heartbeat_paused: bool
     _heartbeat_remaining: float | None
+    _missed_heartbeats: int
 
     def __init__(
         self,
@@ -261,8 +268,8 @@ class PullMessageStream(MessageStream):
         self._priority = priority
         self._heartbeat_paused = False
         self._heartbeat_remaining = None
-        # Set thresholds with defaults to 50% if not specified
-        self._threshold_messages = threshold_messages if threshold_messages is not None else batch // 2
+        # Default thresholds to 50%, rounding messages up so a batch of one still refills.
+        self._threshold_messages = threshold_messages if threshold_messages is not None else (batch + 1) // 2
         self._threshold_bytes = (
             threshold_bytes
             if threshold_bytes is not None and max_bytes is not None
@@ -275,6 +282,7 @@ class PullMessageStream(MessageStream):
         self._heartbeat_task: asyncio.Task | None = None
         self._started = False
         self._heartbeat_deadline = time.time() + (heartbeat * 2) if heartbeat is not None else None
+        self._missed_heartbeats = 0
 
         # Register disconnect/reconnect callbacks for heartbeat timer (ADR-37)
         if heartbeat is not None:
@@ -326,6 +334,7 @@ class PullMessageStream(MessageStream):
             # Reset heartbeat timer on any message (ADR-37)
             if self._heartbeat is not None:
                 self._heartbeat_deadline = time.time() + (self._heartbeat * 2)
+                self._missed_heartbeats = 0
 
             # Handle status messages
             if raw_msg.status is not None:
@@ -455,12 +464,29 @@ class PullMessageStream(MessageStream):
 
                 # Check if heartbeat timeout has been reached (2x idle_heartbeat)
                 if self._heartbeat_deadline is not None and time.time() > self._heartbeat_deadline:
+                    self._missed_heartbeats += 1
                     logger.warning(
-                        "Heartbeat timeout: no message received within %.2fs (2x idle_heartbeat of %.2fs)",
+                        "Heartbeat timeout %d: no message received within %.2fs (2x idle_heartbeat of %.2fs)",
+                        self._missed_heartbeats,
                         self._heartbeat * 2,
                         self._heartbeat,
                     )
-                    # Reset pending counts and request more messages (non-terminal)
+
+                    if self._missed_heartbeats >= _MAX_MISSED_HEARTBEATS:
+                        # The consumer is unreachable -- it may have been deleted
+                        # or lost with the server it lived on. End the stream so
+                        # the caller sees it; an ordered consumer takes this as
+                        # its cue to reset and recreate. Unsubscribing wakes a
+                        # pending __anext__, which finishes cleanup; this task
+                        # must not run _cleanup itself because that would cancel
+                        # and await the task it is running on.
+                        self._terminated = True
+                        with contextlib.suppress(Exception):
+                            await self._subscription.unsubscribe()
+                        return
+
+                    # First miss: the batch may simply have been lost, so reset
+                    # the pending counts and ask again before giving up.
                     self._pending_messages = 0
                     self._pending_bytes = 0
                     await self._send_request()
@@ -575,7 +601,8 @@ class PullConsumer(Consumer):
         """Fetch the next single message from the consumer.
 
         Args:
-            max_wait: Maximum time to wait for a message in seconds
+            max_wait: Server request expiry in seconds. The client allows an extra
+                      second for replies in transit.
             heartbeat: Heartbeat interval in seconds
             min_ack_pending: Minimum number of unacknowledged messages that can be pending
             min_pending: Minimum number of messages that should be pending in the stream
@@ -633,7 +660,7 @@ class PullConsumer(Consumer):
             priority_group: Priority group for message fetching
             priority: Priority level (0-9, lower is higher priority). Requires priority_group
                      and consumer with PriorityPolicyPrioritized.
-            threshold_messages: Refill threshold for messages (default: max_messages // 2).
+            threshold_messages: Refill threshold for messages (default: half of max_messages, rounded up).
                               When pending messages falls below this, a new batch is requested.
             threshold_bytes: Refill threshold for bytes (default: max_bytes // 2).
                            When pending bytes falls below this, a new batch is requested.
@@ -712,7 +739,8 @@ class PullConsumer(Consumer):
         Args:
             max_messages: Maximum number of messages to fetch (mutually exclusive with max_bytes)
             max_bytes: Maximum bytes to fetch (mutually exclusive with max_messages)
-            max_wait: Maximum time to wait for messages in seconds
+            max_wait: Server request expiry in seconds. The client allows an extra
+                      second for replies in transit.
             heartbeat: Heartbeat interval in seconds
             min_ack_pending: Minimum number of unacknowledged messages that can be pending
             min_pending: Minimum number of messages that should be pending in the stream

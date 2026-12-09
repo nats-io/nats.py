@@ -18,7 +18,7 @@ from nats.errors import ProtocolError
 
 class Transport(abc.ABC):
     @abc.abstractmethod
-    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: int):
+    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):
         """
         Connects to a server using the implemented transport. The uri passed is of type ParseResult that can be
         obtained calling urllib.parse.urlparse.
@@ -31,7 +31,7 @@ class Transport(abc.ABC):
         uri: Union[str, ParseResult],
         ssl_context: ssl.SSLContext,
         buffer_size: int,
-        connect_timeout: int,
+        connect_timeout: float,
     ):
         """
         connect_tls is similar to connect except it tries to connect to a secure endpoint, using the provided ssl
@@ -113,7 +113,7 @@ class TcpTransport(Transport):
         self._bare_io_writer: Optional[asyncio.StreamWriter] = None
         self._io_writer: Optional[asyncio.StreamWriter] = None
 
-    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: int):
+    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):
         r, w = await asyncio.wait_for(
             asyncio.open_connection(
                 host=uri.hostname,
@@ -137,7 +137,7 @@ class TcpTransport(Transport):
         uri: Union[str, ParseResult],
         ssl_context: ssl.SSLContext,
         buffer_size: int,
-        connect_timeout: int,
+        connect_timeout: float,
     ) -> None:
         assert self._io_writer, f"{type(self).__name__}.connect must be called first"
 
@@ -151,7 +151,17 @@ class TcpTransport(Transport):
             # hostname here will be passed directly as string
             server_hostname=uri if isinstance(uri, str) else uri.hostname,
         )
-        transport = await asyncio.wait_for(transport_future, connect_timeout)
+        try:
+            transport = await asyncio.wait_for(transport_future, connect_timeout)
+            if transport is None:
+                raise ConnectionError("nats: connection closed during TLS handshake")
+        except BaseException:
+            # start_tls replaced the protocol: the old writer's close future may
+            # never complete after a failed or cancelled handshake.
+            self._io_writer.transport.close()
+            self._bare_io_reader = self._io_reader = None
+            self._bare_io_writer = self._io_writer = None
+            raise
         writer = asyncio.StreamWriter(transport, protocol, reader, asyncio.get_running_loop())
         self._io_reader, self._io_writer = reader, writer
 
@@ -199,7 +209,7 @@ class WebSocketTransport(Transport):
         self._using_tls: Optional[bool] = None
         self._ws_headers = ws_headers
 
-    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: int):
+    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: float):
         headers = self._get_custom_headers()
         # for websocket library, the uri must contain the scheme already
         self._ws = await self._client.ws_connect(uri.geturl(), timeout=connect_timeout, headers=headers, max_msg_size=0)
@@ -210,7 +220,7 @@ class WebSocketTransport(Transport):
         uri: Union[str, ParseResult],
         ssl_context: ssl.SSLContext,
         buffer_size: int,
-        connect_timeout: int,
+        connect_timeout: float,
     ):
         if self._ws and not self._ws.closed:
             if self._using_tls:
@@ -257,13 +267,14 @@ class WebSocketTransport(Transport):
             await self._ws.send_bytes(message)
 
     async def wait_closed(self):
-        await self._close_task
+        if self._ws is not None:
+            await self._close_task
         if self._client:
             await self._client.close()
         self._ws = self._client = None
 
     def close(self):
-        if not self._ws:
+        if self._ws is None:
             return
         self._close_task = asyncio.create_task(self._ws.close())
 

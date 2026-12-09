@@ -328,6 +328,27 @@ class JetStreamContext(JetStreamManager):
         :param ordered_consumer: Enable ordered consumer mode. Not available with durable consumers or queue groups.
         :param idle_heartbeat: Enable Heartbeats for a consumer to detect failures.
         :param flow_control: Enable Flow Control for a consumer.
+        :param config: Consumer configuration used when a consumer is created. For an existing durable consumer, the consumer's current configuration is used instead.
+        :param pending_msgs_limit: Maximum number of messages buffered by the client for this subscription.
+        :param pending_bytes_limit: Maximum number of bytes buffered by the client for this subscription.
+
+        The pending limits bound only the client-side buffer. The number of
+        unacknowledged messages the server can deliver is controlled independently
+        by the consumer's ``max_ack_pending``, which uses the server default when
+        an auto-created consumer does not set it. When the client buffer is full,
+        messages are dropped and a ``SlowConsumerError`` is reported to the error
+        callback. For consumers that require acknowledgements, a dropped message
+        remains unacknowledged and is redelivered after ``ack_wait``. To keep the
+        client buffer and server in-flight limit aligned, set both values::
+
+            sub = await js.subscribe(
+                "orders.*",
+                pending_msgs_limit=500,
+                config=nats.js.api.ConsumerConfig(max_ack_pending=500),
+            )
+
+        Ordered consumers do not use acknowledgements. Pull subscriptions bound
+        the number of in-flight messages per fetch request instead.
 
         ::
 

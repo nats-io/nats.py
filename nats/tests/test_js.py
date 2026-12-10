@@ -5705,12 +5705,108 @@ class ObjectStoreTest(SingleJetStreamServerTestCase):
         res = await obs.get("A")
         assert res.data == b"A"
         to_update_meta = res.info.meta
-        to_update_meta.name = "Z"
+        to_update_meta.name = "C"
         to_update_meta.description = "changed"
         with pytest.raises(ObjectAlreadyExists):
             await obs.update_meta("A", to_update_meta)
 
         await nc.close()
+
+    @async_test
+    async def test_object_update_meta_rename(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+
+        obs = await js.create_object_store("RENAME_FILES")
+
+        data = bytes(range(256)) * 1200
+        info = await obs.put("draft", data)
+        assert info.chunks == 3
+
+        # Renaming to a name that is not in use keeps the stored chunks.
+        meta = info.meta
+        meta.name = "final"
+        await obs.update_meta("draft", meta)
+
+        res = await obs.get("final")
+        assert res.data == data
+        assert res.info.nuid == info.nuid
+        assert res.info.chunks == 3
+        assert res.info.digest == info.digest
+
+        with pytest.raises(ObjectNotFoundError):
+            await obs.get_info("draft")
+        entries = await obs.list(ignore_deletes=True)
+        assert [entry.name for entry in entries] == ["final"]
+
+        # Renaming onto a deleted object reuses its name.
+        await obs.put("old", b"old")
+        await obs.delete("old")
+        meta = res.info.meta
+        meta.name = "old"
+        await obs.update_meta("final", meta)
+
+        res = await obs.get("old")
+        assert res.data == data
+        with pytest.raises(ObjectNotFoundError):
+            await obs.get_info("final")
+
+        # Renaming onto a live object is rejected and leaves both objects as they were.
+        await obs.put("live", b"live")
+        meta = res.info.meta
+        meta.name = "live"
+        with pytest.raises(ObjectAlreadyExists):
+            await obs.update_meta("old", meta)
+
+        assert (await obs.get("old")).data == data
+        assert (await obs.get("live")).data == b"live"
+
+        await nc.close()
+
+    @async_test
+    async def test_concurrent_renames_to_same_destination(self):
+        nc = await nats.connect()
+        try:
+            js = nc.jetstream()
+            obs = await js.create_object_store("RENAME_RACE")
+            await obs.put("deleted", b"previous")
+            await obs.delete("deleted")
+
+            for destination in ("unused", "deleted"):
+                with self.subTest(destination=destination):
+                    sources = ("first-" + destination, "second-" + destination)
+                    for source in sources:
+                        await obs.put(source, source.encode())
+
+                    # Hold the first publish until both renames have checked the destination.
+                    both_ready = asyncio.Event()
+                    publish = js.publish
+                    arrivals = 0
+
+                    async def publish_together(*args, **kwargs):
+                        nonlocal arrivals
+                        arrivals += 1
+                        if arrivals == 2:
+                            both_ready.set()
+                        await asyncio.wait_for(both_ready.wait(), timeout=5)
+                        return await publish(*args, **kwargs)
+
+                    with mock.patch.object(js, "publish", publish_together):
+                        results = await asyncio.gather(
+                            *(obs.update_meta(source, nats.js.api.ObjectMeta(name=destination)) for source in sources),
+                            return_exceptions=True,
+                        )
+
+                    assert results.count(None) == 1
+                    winner = results.index(None)
+                    loser = 1 - winner
+                    assert isinstance(results[loser], ObjectAlreadyExists)
+                    assert (await obs.get(destination)).data == sources[winner].encode()
+                    assert (await obs.get(sources[loser])).data == sources[loser].encode()
+                    with pytest.raises(ObjectNotFoundError):
+                        await obs.get_info(sources[winner])
+        finally:
+            await nc.close()
 
     @async_test
     async def test_object_list(self):

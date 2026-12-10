@@ -533,6 +533,36 @@ class KeyValue:
 
         return entries
 
+    async def list_keys(self, filters: Optional[List[str]] = None) -> List[str]:
+        """
+        Returns a list of the keys from a KeyValue store, filtered by the server.
+
+        Unlike `keys`, which matches substrings on the client after receiving
+        every key, `filters` here are subject patterns such as ``user.*`` or
+        ``config.>`` that the server applies, so only matching keys are sent.
+
+        :param filters: Key patterns to match. All keys are returned when omitted.
+        """
+        if filters:
+            watcher = await self.watch_filtered(filters, ignore_deletes=True, meta_only=True)
+        else:
+            watcher = await self.watchall(ignore_deletes=True, meta_only=True)
+
+        keys = []
+        try:
+            async for entry in watcher:
+                # None entry is used to signal that there is no more info.
+                if not entry:
+                    break
+                keys.append(entry.key)
+        finally:
+            await watcher.stop()
+
+        if not keys:
+            raise nats.js.errors.NoKeysError
+
+        return keys
+
     async def watch(
         self,
         keys,
@@ -548,7 +578,40 @@ class KeyValue:
         The first update after starting the watch is None in case
         there are no pending updates.
         """
-        subject = f"{self._pre}{keys}"
+        return await self.watch_filtered(
+            [keys],
+            headers_only=headers_only,
+            include_history=include_history,
+            ignore_deletes=ignore_deletes,
+            meta_only=meta_only,
+            inactive_threshold=inactive_threshold,
+        )
+
+    async def watch_filtered(
+        self,
+        keys: List[str],
+        headers_only=False,
+        include_history=False,
+        ignore_deletes=False,
+        meta_only=False,
+        inactive_threshold=None,
+    ) -> KeyWatcher:
+        """
+        watch_filtered is like watch, but matches keys against any of
+        several patterns. The server does the filtering.
+
+        Watching more than one pattern requires nats-server 2.10 or later.
+        """
+        if not keys:
+            raise ValueError("nats: at least one key pattern is required")
+
+        config = None
+        if len(keys) == 1:
+            subject = f"{self._pre}{keys[0]}"
+        else:
+            # The consumer filters on the patterns; the subject only names the bucket.
+            subject = f"{self._pre}>"
+            config = api.ConsumerConfig(filter_subjects=[f"{self._pre}{key}" for key in keys])
         watcher = KeyValue.KeyWatcher(self)
         init_setup: asyncio.Future[bool] = asyncio.Future()
 
@@ -614,6 +677,7 @@ class KeyValue:
             stream=self._stream,
             cb=watch_updates,
             ordered_consumer=True,
+            config=config,
             deliver_policy=deliver_policy,
             headers_only=meta_only,
             inactive_threshold=inactive_threshold,

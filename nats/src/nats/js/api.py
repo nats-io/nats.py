@@ -129,20 +129,38 @@ class Base:
             date = date.replace(tzinfo=datetime.timezone.utc)
         elif date.tzinfo != datetime.timezone.utc:
             date = date.astimezone(datetime.timezone.utc)
-        return date.isoformat().replace("+00:00", "Z").replace(".000000", "")
+        return date.isoformat().replace("+00:00", "Z")
 
     @staticmethod
     def _parse_utc_iso(time_string: str) -> datetime.datetime:
-        """Parse an ISO 8601 timestamp (with nanoseconds) into a UTC datetime."""
-        # Replace Z with UTC offset
-        s = time_string.replace("Z", "+00:00")
-        # Trim fractional seconds to 6 digits (microsecond precision) when microseconds are present.
+        """Parse an ISO 8601 timestamp (with nanoseconds) into a UTC datetime.
+
+        Tolerant of the shapes servers emit in the wild:
+        - fractional seconds absent entirely ("...:00Z")
+        - fractional seconds with more or fewer than 6 digits
+        - trailing "Z", explicit "+hh:mm"/"-hh:mm" offsets, or no offset at all
+        """
+        s = time_string.strip()
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        # Split off fractional seconds without assuming the timezone part.
+        frac = ""
         if "." in s:
-            date_part, frac_tz = s.split(".", 1)
-            frac, tz = frac_tz.split("+")
+            s, frac = s.split(".", 1)
+        if frac:
+            # Timezone (if any) may ride after the fraction; separate it.
+            tz = ""
+            for i, ch in enumerate(frac):
+                if ch in "+-" and i > 0:
+                    tz = frac[i:]
+                    frac = frac[:i]
+                    break
             frac = frac[:6].ljust(6, "0")  # normalize to exactly 6 digits
-            s = f"{date_part}.{frac}+{tz}"
-        return datetime.datetime.fromisoformat(s).astimezone(datetime.timezone.utc)
+            s = f"{s}.{frac}{tz}"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
 
     @classmethod
     def from_response(cls: type[_B], resp: Dict[str, Any]) -> _B:
@@ -744,6 +762,13 @@ class ConsumerConfig(Base):
     # Introduced in nats-server 2.11.0.
     priority_groups: Optional[list[str]] = None
 
+    # Maximum number of messages allowed in a single pull request.
+    max_batch: Optional[int] = None
+    # Maximum expiration allowed for a single pull request.
+    max_expires: Optional[float] = None  # in seconds
+    # Maximum byte budget allowed in a single pull request.
+    max_bytes: Optional[int] = None
+
     @classmethod
     def from_response(cls, resp: Dict[str, Any]):
         cls._convert_nanoseconds(resp, "ack_wait")
@@ -751,6 +776,7 @@ class ConsumerConfig(Base):
         cls._convert_nanoseconds(resp, "inactive_threshold")
         cls._convert_utc_iso(resp, "opt_start_time")
         cls._convert_nanoseconds(resp, "priority_timeout")
+        cls._convert_nanoseconds(resp, "max_expires")
         if "backoff" in resp:
             resp["backoff"] = [val / _NANOSECOND for val in resp["backoff"]]
         return super().from_response(resp)
@@ -764,6 +790,8 @@ class ConsumerConfig(Base):
         result["inactive_threshold"] = self._to_nanoseconds(self.inactive_threshold)
         if self.priority_timeout is not None:
             result["priority_timeout"] = self._to_nanoseconds(self.priority_timeout)
+        if self.max_expires is not None:
+            result["max_expires"] = self._to_nanoseconds(self.max_expires)
         if self.backoff:
             result["backoff"] = [self._to_nanoseconds(i) for i in self.backoff]
         return result

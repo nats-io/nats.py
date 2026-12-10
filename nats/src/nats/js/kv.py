@@ -479,9 +479,11 @@ class KeyValue:
                 # If NATS server < 2.10, filters might be ignored.
                 if consumer_info.config.filter_subject != ">":
                     logger.warning("Server may ignore filters if version is < 2.10.")
+            init_done = False
             async for key in watcher:
                 # None entry is used to signal that there is no more info.
                 if not key:
+                    init_done = True
                     break
 
                 # Apply filters if any were provided
@@ -499,6 +501,9 @@ class KeyValue:
         else:
             with suppress(nats.errors.ConnectionClosedError, nats.errors.BadSubscriptionError):
                 await watcher.stop()
+
+        if not init_done:
+            raise nats.js.errors.Error("KeyValue.keys() watcher stopped before initial values completed")
 
         if not keys:
             raise nats.js.errors.NoKeysError

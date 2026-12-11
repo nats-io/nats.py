@@ -3078,6 +3078,91 @@ class AckPolicyTest(SingleJetStreamServerTestCase):
         assert received
 
 
+class AckNonJSMessageTest(unittest.IsolatedAsyncioTestCase):
+    # Subject without domain: $JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<tm>.<pending>
+    V1_REPLY = "$JS.ACK.stream.consumer.1.2.2.1662856107340506000.20"
+    # Subject with domain: $JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<delivered>.
+    #   <sseq>.<cseq>.<tm>.<pending>.<a token with a random value>
+    V2_REPLY = "$JS.ACK.foo_domain.bar_account.stream.consumer.1.2.2.1662856107340506000.20.123456"
+
+    ACK_METHODS = ("ack", "ack_sync", "nak", "in_progress", "term")
+
+    @staticmethod
+    def _mock_client():
+        nc = mock.Mock()
+        nc.publish = mock.AsyncMock()
+        nc.request = mock.AsyncMock()
+        return nc
+
+    async def test_ack_methods_raise_when_reply_is_not_a_js_ack_subject(self):
+        replies = (
+            None,
+            "",
+            "_INBOX.7YqKp3Lm",
+            "reply.to.me",
+            "$JS.ACK.too.few.tokens",
+            "$JS.API.CONSUMER.MSG.NEXT.stream.consumer.1",
+            "$JS.FC.stream.consumer.1",
+        )
+        for reply in replies:
+            for name in self.ACK_METHODS:
+                with self.subTest(reply=reply, method=name):
+                    nc = self._mock_client()
+                    msg = Msg(nc, reply=reply)
+                    with self.assertRaises(NotJSMessageError):
+                        await getattr(msg, name)()
+                    nc.publish.assert_not_awaited()
+                    nc.request.assert_not_awaited()
+                    self.assertFalse(msg.is_acked)
+
+    async def test_ack_methods_still_work_on_js_ack_subject(self):
+        for reply in (self.V1_REPLY, self.V2_REPLY):
+            expected = {
+                "ack": ("publish", (reply,), {}),
+                "ack_sync": ("request", (reply,), {"timeout": 1.0}),
+                "nak": ("publish", (reply, b"-NAK"), {}),
+                "in_progress": ("publish", (reply, b"+WPI"), {}),
+                "term": ("publish", (reply, b"+TERM"), {}),
+            }
+            for name, (api, args, kwargs) in expected.items():
+                with self.subTest(reply=reply, method=name):
+                    nc = self._mock_client()
+                    msg = Msg(nc, reply=reply)
+                    await getattr(msg, name)()
+                    getattr(nc, api).assert_awaited_once_with(*args, **kwargs)
+                    self.assertEqual(msg.is_acked, name != "in_progress")
+
+
+class AckNonJSMessageServerTest(SingleServerTestCase):
+    @async_test
+    async def test_ack_methods_on_core_request_reply_message(self):
+        nc = await nats.connect()
+        errors = []
+        done = asyncio.Event()
+
+        async def responder(msg):
+            assert msg.reply.startswith("_INBOX.")
+            for ack in (msg.ack, msg.ack_sync, msg.nak, msg.in_progress, msg.term):
+                try:
+                    await ack()
+                except NotJSMessageError as e:
+                    errors.append(e)
+            self.assertFalse(msg.is_acked)
+            done.set()
+
+        await nc.subscribe("service", cb=responder)
+        await nc.flush()
+
+        # Nothing is published to the requester's inbox, so the request can only time out.
+        with self.assertRaises(nats.errors.TimeoutError):
+            await nc.request("service", b"ping", timeout=1)
+        await asyncio.wait_for(done.wait(), timeout=1)
+
+        self.assertEqual(len(errors), 5)
+
+        await nc.close()
+
+
 class AckV2Test(SingleJetStreamServerAckV2TestCase):
     @async_test
     async def test_ordered_consumer(self):

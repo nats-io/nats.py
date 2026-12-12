@@ -141,8 +141,7 @@ class Msg:
         in_progress acknowledges a message delivered by JetStream is still being worked on.
         Unlike other types of acks, an in-progress ack (+WPI) can be done multiple times.
         """
-        if self.reply is None or self.reply == "":
-            raise NotJSMessageError
+        Msg.Metadata._get_metadata_fields(self.reply)
         await self._client.publish(self.reply, Msg.Ack.Progress)
 
     async def term(self) -> None:
@@ -173,8 +172,11 @@ class Msg:
         return Msg.Metadata._get_metadata_fields(reply)
 
     def _check_reply(self) -> None:
-        if self.reply is None or self.reply == "":
-            raise NotJSMessageError
+        # Only a JetStream ack subject may be acked. A core NATS message can
+        # carry a reply subject of its own, an inbox from `request()` or one
+        # given to `publish()`, and publishing an ack payload there would be
+        # read as a reply by whoever is waiting on it.
+        Msg.Metadata._get_metadata_fields(self.reply)
         if self._ackd:
             raise MsgAlreadyAckdError(self)
 

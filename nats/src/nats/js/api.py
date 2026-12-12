@@ -31,6 +31,7 @@ class Header(str, Enum):
     EXPECTED_LAST_MSG_ID = "Nats-Expected-Last-Msg-Id"
     EXPECTED_LAST_SEQUENCE = "Nats-Expected-Last-Sequence"
     EXPECTED_LAST_SUBJECT_SEQUENCE = "Nats-Expected-Last-Subject-Sequence"
+    EXPECTED_LAST_SUBJECT_SEQUENCE_SUBJECT = "Nats-Expected-Last-Subject-Sequence-Subject"
     EXPECTED_STREAM = "Nats-Expected-Stream"
     # Decimal counter delta, for example ``"5"`` or ``"-2"`` (ADR-49).
     INCR = "Nats-Incr"

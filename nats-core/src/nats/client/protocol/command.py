@@ -11,9 +11,9 @@ if TYPE_CHECKING:
 
     from nats.client.protocol.types import ConnectInfo
 
-# Header keys must be printable ASCII without separators (RFC 7230 token
-# characters); anything else, CRLF in particular, is rejected outright.
-_HEADER_KEY_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Header names are printable ASCII (33 to 126) except the colon (ADR-4);
+# anything else, whitespace and CRLF in particular, is rejected outright.
+_HEADER_KEY_RE = re.compile(r"[!-9;-~]+")
 
 # Header values are trimmed and CR/LF/NUL are replaced by spaces so a value can
 # never terminate the header line or inject further protocol commands.
@@ -63,7 +63,7 @@ def encode_pub(
 def encode_headers(headers: Mapping[str, str | list[str]]) -> bytes:
     """Encode a headers dict into the ``NATS/1.0`` wire form, including the trailing blank line.
 
-    Keys must be non-empty printable ASCII without separator characters.
+    Keys must be non-empty printable ASCII without whitespace or a colon.
     Values are trimmed and any CR or LF inside them is replaced by a space.
 
     Raises:

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import NotRequired, TypedDict
 from urllib.parse import urlparse
 
+import nats.server
 import pytest
 from nats.server import Server, ServerCluster, ServerError, run, run_cluster
 
@@ -466,6 +467,56 @@ async def test_run_with_startup_timeout():
     # Use an impossibly short timeout that should always fail
     with pytest.raises(asyncio.TimeoutError):
         await run(port=0, timeout=0.0)
+
+
+@pytest.fixture
+def started_processes(monkeypatch):
+    """Record every nats-server process the module starts."""
+    processes = []
+    create = nats.server._create_server_process
+
+    async def recording_create(**kwargs):
+        process = await create(**kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(nats.server, "_create_server_process", recording_create)
+    return processes
+
+
+async def test_run_stops_server_on_startup_timeout(started_processes):
+    """Test that run stops the server process when startup times out."""
+    with pytest.raises(asyncio.TimeoutError):
+        await run(port=0, timeout=0.0)
+
+    assert len(started_processes) == 1
+    assert started_processes[0].returncode is not None
+
+
+async def test_run_stops_server_when_cancelled(started_processes):
+    """Test that run stops the server process when cancelled during startup."""
+    task = asyncio.create_task(run(port=0))
+    while not started_processes:
+        await asyncio.sleep(0)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert started_processes[0].returncode is not None
+
+
+async def test_run_cluster_stops_servers_when_cancelled(started_processes):
+    """Test that run_cluster stops started and starting nodes when cancelled."""
+    task = asyncio.create_task(run_cluster(size=3))
+    while len(started_processes) < 2:
+        await asyncio.sleep(0.01)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert all(process.returncode is not None for process in started_processes)
 
 
 async def test_run_with_specific_ipv4_address():

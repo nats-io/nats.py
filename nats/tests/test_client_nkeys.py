@@ -1,7 +1,9 @@
 import asyncio
+import base64
 import json
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,7 +17,7 @@ except ModuleNotFoundError:
     nkeys_installed = False
 
 from nats.aio.client import Client as NATS
-from nats.aio.client import RawCredentials
+from nats.aio.client import RawCredentials, _sign_nonce
 from nats.aio.errors import *
 from nats.errors import *
 
@@ -70,6 +72,72 @@ def test_user_credentials_jwt_marker_after_preamble(tmp_path, credential_kind):
     credentials = {"raw": RawCredentials(contents), "str": str(filename), "path": filename}[credential_kind]
 
     assert NATS()._read_creds_user_jwt(credentials) == bytearray(b"synthetic-jwt")
+
+
+def test_sign_nonce_with_older_nkeys():
+    kp = Mock(spec=["sign", "wipe"])
+    kp.sign.return_value = b"\xff\xfe"
+    assert _sign_nonce(kp, "challenge") == b"//4="
+    kp.sign.assert_called_once_with(b"challenge")
+    kp.wipe.assert_called_once_with()
+
+
+def test_sign_nonce_failure_does_not_retry_without_context():
+    kp = Mock(spec=["sign_nonce", "sign", "wipe"])
+    kp.sign_nonce.side_effect = AttributeError("signing failed")
+    with pytest.raises(AttributeError, match="signing failed"):
+        _sign_nonce(kp, "challenge")
+    kp.sign_nonce.assert_called_once_with(b"challenge")
+    kp.sign.assert_not_called()
+    kp.wipe.assert_called_once_with()
+
+
+@pytest.mark.parametrize("credentials", ["seed", "creds", "files"])
+@pytest.mark.parametrize("algorithm", ["ed25519", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"])
+def test_connect_signs_each_server_nonce(tmp_path, credentials, algorithm):
+    nkeys = pytest.importorskip("nkeys")
+    if algorithm == "ed25519":
+        kp = nkeys.from_seed(nkeys.encode_seed(bytes(range(32)), nkeys.PREFIX_BYTE_USER))
+    else:
+        if not hasattr(nkeys.KeyPair, "sign_nonce"):
+            pytest.skip("requires nkeys with ML-DSA support")
+        pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
+        kp = nkeys.from_raw_seed(bytes(range(32)), nkeys.PREFIX_BYTE_USER, algorithm)
+
+    nc = NATS()
+    nc.options.update(verbose=False, pedantic=False, token=None, password=None, name=None, no_echo=False)
+    nc._auth_configured = True
+    if credentials == "seed":
+        nc._nkeys_seed_str = kp.seed.decode()
+    elif credentials == "creds":
+        nc._user_credentials = RawCredentials(
+            "-----BEGIN NATS USER JWT-----\ntest-jwt\n------END NATS USER JWT------\n"
+            f"-----BEGIN USER NKEY SEED-----\n{kp.seed.decode()}\n------END USER NKEY SEED------\n"
+        )
+    else:
+        jwt_file, seed_file = tmp_path / "user.jwt", tmp_path / "user.nk"
+        jwt_file.write_bytes(b"test-jwt")
+        seed_file.write_bytes(kp.seed)
+        nc._user_credentials = (str(jwt_file), str(seed_file))
+    nc._setup_nkeys_connect()
+
+    # Reconnect reuses the handlers with a fresh INFO nonce.
+    for nonce in ("first-challenge", "next-challenge"):
+        nc._server_info["nonce"] = nonce
+        options = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+        if credentials == "seed":
+            assert options["nkey"] == kp.public_key.decode()
+            assert "jwt" not in options
+        else:
+            assert options["jwt"] == "test-jwt"
+            assert "nkey" not in options
+        sig = base64.b64decode(options["sig"], validate=True)
+        if algorithm == "ed25519":
+            assert kp.verify(nonce.encode(), sig)
+        else:
+            assert kp.verify(nonce.encode(), sig, context=b"NATS client auth nonce v1")
+            with pytest.raises(nkeys.InvalidSignatureError):
+                kp.verify(nonce.encode(), sig)
 
 
 class ClientNkeysAuthTest(NkeysServerTestCase):

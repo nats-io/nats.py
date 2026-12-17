@@ -234,6 +234,12 @@ Usage:
 await nats.connect("tls://connect.ngs.global:4222", user_credentials="/path/to/secret.creds")
 ```
 
+ML-DSA credentials require a server with ML-DSA support and a build of
+`nkeys[pq]` that provides `KeyPair.sign_nonce`. Pass a credentials file with
+`user_credentials` or a seed file with `nkeys_seed`. The client signs each
+server nonce, including on reconnect. Ed25519 works with older versions of
+`nkeys`.
+
 ---
 
 ## Client and Orbit

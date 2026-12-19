@@ -216,6 +216,9 @@ class Subscription(AsyncIterable[Message], AbstractAsyncContextManager["Subscrip
         if self._max_pending_bytes is not None and self._pending_bytes + message_size > self._max_pending_bytes:
             raise ValueError(f"Byte limit exceeded: {self._pending_bytes + message_size} > {self._max_pending_bytes}")
 
+        if self._pending_queue.full():
+            raise asyncio.QueueFull
+
         for callback in self._callbacks:
             try:
                 callback(message)

@@ -1693,7 +1693,7 @@ def test_enqueue_does_not_invoke_callbacks_when_queue_is_full():
         client=MagicMock(),
         subject="test.full",
         queue="",
-        sid=1,
+        sid="1",
         max_pending_messages=1,
     )
     subscription.add_callback(received.append)

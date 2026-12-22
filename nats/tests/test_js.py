@@ -99,6 +99,15 @@ class APIDataClassTest(unittest.TestCase):
         d = cfg.as_dict()
         assert "limit_marker_ttl" not in d
 
+    def test_bucket_config_ttl_round_trip(self):
+        for config_class in (nats.js.api.KeyValueConfig, nats.js.api.ObjectStoreConfig):
+            with self.subTest(config_class=config_class):
+                config = config_class(bucket="TEST", ttl=1.5)
+                data = config.as_dict()
+                assert data["ttl"] == 1500000000
+                restored = config_class.from_response(data)
+                assert restored.ttl == 1.5
+
     def test_key_value_config_metadata(self):
         for metadata in (None, {}, {"owner": "example", "environment": "test"}):
             with self.subTest(metadata=metadata):

@@ -1038,6 +1038,11 @@ class KeyValueConfig(Base):
     limit_marker_ttl: Optional[float] = None  # in seconds; client-side only
     metadata: Optional[Dict[str, str]] = None  # User-defined string key/value pairs.
 
+    @classmethod
+    def from_response(cls, resp: Dict[str, Any]):
+        cls._convert_nanoseconds(resp, "ttl")
+        return super().from_response(resp)
+
     def as_dict(self) -> Dict[str, object]:
         result = super().as_dict()
         result["ttl"] = self._to_nanoseconds(self.ttl)
@@ -1072,6 +1077,11 @@ class ObjectStoreConfig(Base):
     storage: Optional[StorageType] = None
     replicas: int = 1
     placement: Optional[Placement] = None
+
+    @classmethod
+    def from_response(cls, resp: Dict[str, Any]):
+        cls._convert_nanoseconds(resp, "ttl")
+        return super().from_response(resp)
 
     def as_dict(self) -> Dict[str, object]:
         result = super().as_dict()

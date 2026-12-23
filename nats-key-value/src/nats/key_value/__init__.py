@@ -597,7 +597,7 @@ class KeyValue:
         subject = f"{self._pre}>"
         config = OrderedConsumerConfig(
             filter_subjects=[subject],
-            deliver_policy="all",
+            deliver_policy="last_per_subject",
         )
         consumer = await self._js.ordered_consumer(self._stream_name, config)
         info = await consumer.get_info()
@@ -614,12 +614,16 @@ class KeyValue:
         now = datetime.now(timezone.utc)
         for entry in delete_markers:
             subject = f"{self._pre}{entry.key}"
-            keep = 0
+            # The purge sequence is exclusive, so revisions written after the scan are kept.
+            sequence = entry.revision + 1
             if older_than.total_seconds() > 0:
                 age = now - entry.created
                 if age.total_seconds() < older_than.total_seconds():
-                    keep = 1
-            await self._stream.purge(filter=subject, keep=keep)
+                    sequence = entry.revision
+            if sequence == 1:
+                # Nothing precedes the first revision, and older servers treat seq=1 as unbounded.
+                continue
+            await self._stream.purge(filter=subject, sequence=sequence)
 
     async def status(self) -> KeyValueStatus:
         """Get the status of this bucket.

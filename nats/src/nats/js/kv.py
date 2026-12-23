@@ -209,6 +209,13 @@ class KeyValue:
         # Check headers to see if deleted or purged.
         if msg.headers:
             op = msg.headers.get(KV_OP, None)
+            if op is None:
+                # Markers placed by the server, e.g. when a key expires, have no KV-Operation.
+                reason = msg.headers.get(KV_MARKER_REASON, None)
+                if reason in ("MaxAge", "Purge"):
+                    op = KV_PURGE
+                elif reason == "Remove":
+                    op = KV_DEL
             if op == KV_DEL or op == KV_PURGE:
                 raise nats.js.errors.KeyDeletedError(entry, op)
 

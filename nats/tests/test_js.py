@@ -5152,6 +5152,37 @@ class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
 
         await nc.close()
 
+    @async_long_test
+    async def test_kv_get_and_create_after_expiry(self):
+        """An expired key is not found, and can be created again, while its marker remains."""
+        nc = await nats.connect()
+        server_version = nc.connected_server_version
+        if server_version.major == 2 and server_version.minor < 11:
+            await nc.close()
+            pytest.skip("limit_marker_ttl requires nats-server v2.11.0 or later")
+
+        js = nc.jetstream()
+        for direct in (False, True):
+            with self.subTest(direct=direct):
+                kv = await js.create_key_value(bucket=f"TEST_EXPIRED_{direct}", limit_marker_ttl=60.0, direct=direct)
+                watcher = await kv.watch("lock")
+                await kv.create("lock", b"first", msg_ttl=1.0)
+
+                marker = None
+                while marker is None or marker.operation != "PURGE":
+                    marker = await watcher.updates(timeout=10)
+                await watcher.stop()
+
+                with pytest.raises(KeyNotFoundError):
+                    await kv.get("lock")
+
+                revision = await kv.create("lock", b"second")
+                assert revision == marker.revision + 1
+                entry = await kv.get("lock")
+                assert entry.value == b"second"
+
+        await nc.close()
+
     @async_test
     async def test_kv_limit_marker_ttl_bucket_status(self):
         """BucketStatus.marker_ttl reflects subject_delete_marker_ttl from stream config."""

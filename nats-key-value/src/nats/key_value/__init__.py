@@ -361,11 +361,7 @@ class KeyLister(AsyncIterator[str]):
                 continue
             key = msg_subject[len(self._prefix) :]
 
-            is_delete = False
-            if msg.headers:
-                kv_op = msg.headers.get(KV_OP)
-                if kv_op in (KV_DEL, KV_PURGE):
-                    is_delete = True
+            is_delete = _op_from_headers(msg.headers) in (KeyValueOp.DELETE, KeyValueOp.PURGE)
 
             if msg.metadata.num_pending == 0:
                 self._done = True

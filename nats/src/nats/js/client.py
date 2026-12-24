@@ -1172,6 +1172,8 @@ class JetStreamContext(JetStreamManager):
 
             :param batch: Number of messages to fetch from server.
             :param timeout: Max duration of the fetch request before it expires.
+                A timed fetch can return a partial batch as soon as the stream
+                has no more messages available.
             :param heartbeat: Idle Heartbeat interval in seconds for the fetch request.
             :param min_pending: Only deliver when the consumer has at least this many
                 pending messages. Requires ``PriorityPolicy.OVERFLOW``.

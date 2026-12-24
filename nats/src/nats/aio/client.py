@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import inspect
 import ipaddress
 import json
@@ -58,7 +59,7 @@ from .subscription import (
     DEFAULT_SUB_PENDING_MSGS_LIMIT,
     Subscription,
 )
-from .transport import TcpTransport, Transport, WebSocketTransport
+from .transport import WS_MAX_FRAME_SIZE, TcpTransport, Transport, WebSocketTransport
 
 try:
     from importlib.metadata import version
@@ -454,6 +455,8 @@ class Client:
         reconnect_to_server_handler: Optional[ReconnectToServerHandler] = None,
         lame_duck_mode_cb: Optional[Callback] = None,
         skip_subject_validation: bool = False,
+        ws_compression: bool = False,
+        ws_max_frame_size: int = WS_MAX_FRAME_SIZE,
     ) -> None:
         """
         Establishes a connection to NATS.
@@ -470,6 +473,10 @@ class Client:
             reply subjects and queue groups on publish, subscribe and request.
             Not recommended: the performance gain is minimal and it removes the
             protection against CRLF injection into the protocol stream.
+        :param ws_compression: Request permessage-deflate compression on WebSocket
+            connections. Used only if the server has WebSocket compression enabled.
+        :param ws_max_frame_size: Max size of a WebSocket frame sent to the server.
+            Capped at the server's max_payload.
 
         Connecting setting all callbacks::
 
@@ -599,6 +606,10 @@ class Client:
         self.options["drain_timeout"] = drain_timeout
         self.options["tls_handshake_first"] = tls_handshake_first
         self.options["ws_connection_headers"] = ws_connection_headers
+        if ws_max_frame_size <= 0:
+            raise ValueError("nats: ws_max_frame_size must be greater than zero")
+        self.options["ws_compression"] = ws_compression
+        self.options["ws_max_frame_size"] = ws_max_frame_size
         self.options["skip_subject_validation"] = skip_subject_validation
         self._skip_subject_validation = skip_subject_validation
 
@@ -836,6 +847,7 @@ class Client:
         if self.is_closed:
             self._status = status
             return
+        was_connecting = self.is_connecting or self.is_reconnecting
         self._status = Client.CLOSED
         self._notify_connection_lost()
 
@@ -876,11 +888,18 @@ class Client:
 
         if self._current_server is not None and self._transport:
             # In case there is any pending data at this point, flush before disconnecting.
-            if self._pending_data_size > 0:
-                self._transport.writelines(self._pending[:])
-                self._pending = []
-                self._pending_data_size = 0
-                await self._transport.drain()
+            with contextlib.suppress(ConnectionResetError):
+                if was_connecting:
+                    # A connect/reconnect handshake may still be in flight on
+                    # this transport; it expects CONNECT next, so pending data
+                    # must not be written into it. Only drain whatever the
+                    # handshake itself already wrote.
+                    await self._transport.drain()
+                elif self._pending_data_size > 0:
+                    self._transport.writelines(self._pending[:])
+                    self._pending = []
+                    self._pending_data_size = 0
+                    await self._transport.drain()
 
         # Cleanup subscriptions since not reconnecting so no need
         # to replay the subscriptions anymore.
@@ -896,6 +915,9 @@ class Client:
                 for fut in sub._pending_next_msgs_calls.values():
                     fut.cancel()
                 sub._pending_next_msgs_calls.clear()
+            # Old style requests wait on a subscription future instead of next_msg.
+            if sub._future is not None and not sub._future.done():
+                sub._future.set_exception(errors.ConnectionClosedError())
         self._subs.clear()
 
         if self._transport is not None:
@@ -1573,7 +1595,11 @@ class Client:
         self._transport_encrypted = False
         websocket = s.uri.scheme in ("ws", "wss")
         if websocket:
-            self._transport = WebSocketTransport(ws_headers=self.options["ws_connection_headers"])
+            self._transport = WebSocketTransport(
+                ws_headers=self.options["ws_connection_headers"],
+                ws_compression=self.options["ws_compression"],
+                max_frame_size=self.options["ws_max_frame_size"],
+            )
         else:
             self._transport = TcpTransport()
         if websocket and self._tls_required:
@@ -1695,13 +1721,13 @@ class Client:
                 # Cancel the previous task in case it may still be running.
                 self._reconnection_task.cancel()
 
-            self._reconnection_task = asyncio.get_running_loop().create_task(self._attempt_reconnect())
+            self._reconnection_task = asyncio.get_running_loop().create_task(self._attempt_reconnect(e))
         else:
             self._process_disconnect()
             self._err = e
             await self._close(Client.CLOSED, True)
 
-    async def _attempt_reconnect(self) -> None:
+    async def _attempt_reconnect(self, disconnect_err: Optional[Exception] = None) -> None:
         assert self._current_server, "Client.connect must be called first"
         if self._reading_task is not None and not self._reading_task.cancelled():
             self._reading_task.cancel()
@@ -1719,9 +1745,15 @@ class Client:
             except Exception as e:
                 await self._run_error_callback(e)
 
-        self._err = None
-        if self._disconnected_cb is not None:
-            await self._run_callback(self._disconnected_cb, name="disconnected")
+        # Expose the cause of the disconnect to disconnected_cb through
+        # last_error, as the non-reconnecting path does, then clear it so
+        # the reconnect attempts start from a clean state.
+        self._err = disconnect_err
+        try:
+            if self._disconnected_cb is not None:
+                await self._run_callback(self._disconnected_cb, name="disconnected")
+        finally:
+            self._err = None
 
         if self.is_closed:
             return
@@ -2331,6 +2363,9 @@ class Client:
 
         if "max_payload" in self._server_info:
             self._max_payload = self._server_info["max_payload"]
+
+        if isinstance(self._transport, WebSocketTransport):
+            self._transport.max_frame_size = min(self.options["ws_max_frame_size"], self._max_payload)
 
         if "client_id" in self._server_info:
             self._client_id = self._server_info["client_id"]

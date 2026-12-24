@@ -4693,3 +4693,145 @@ def test_reconnect_log_does_not_leak_credentials(caplog, url):
         logger.info("Trying to reconnect to %s", _redact_url(url))
     assert "token-secret" not in caplog.text
     assert "example.com:4222" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count", "payload_size"),
+    [
+        (600, 1900),  # exceeds _max_pending_messages (512)
+        (160, 8192),  # exceeds _max_pending_bytes (1 MiB)
+    ],
+)
+async def test_force_flush_concurrent_publish_no_drop_or_repeat(count: int, payload_size: int):
+    """Concurrent publishes while _force_flush awaits drain() are neither dropped nor duplicated."""
+    release_reads = asyncio.Event()
+    received_ids: list[int] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        info = (
+            b'INFO {"server_id":"test","server_name":"test","version":"2.0.0","proto":1,'
+            b'"go":"go1.20","host":"127.0.0.1","port":4222,"headers":true,"max_payload":1048576}\r\n'
+        )
+        writer.write(info)
+        await writer.drain()
+
+        # Complete initial CONNECT + PING handshake.
+        while True:
+            line = await reader.readline()
+            if not line:
+                return
+            if line.startswith(b"PING"):
+                writer.write(b"PONG\r\n")
+                await writer.drain()
+                break
+
+        # Hold reads until all publish tasks have run so the client socket buffer fills and drain() yields.
+        await release_reads.wait()
+
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                if line.startswith(b"PUB "):
+                    parts = line.strip().split()
+                    size = int(parts[-1])
+                    payload = await reader.readexactly(size)
+                    await reader.readexactly(2)  # trailing CRLF
+                    received_ids.append(int(payload[:10]))
+                elif line.startswith(b"PING"):
+                    writer.write(b"PONG\r\n")
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+    try:
+        client = await connect(f"nats://{host}:{port}", timeout=2.0, allow_reconnect=False)
+        try:
+            # Shrink the send buffer and write buffer limit so drain() suspends during burst publishes.
+            connection = client._connection
+            assert isinstance(connection, TcpConnection)
+            writer = connection._writer
+            assert writer is not None
+            sock = writer.transport.get_extra_info("socket")
+            if sock is not None:
+                import socket as _socket
+
+                sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_SNDBUF, 16 * 1024)
+            writer.transport.set_write_buffer_limits(high=16 * 1024, low=4 * 1024)
+
+            padding = b"x" * (payload_size - 10)
+
+            async def publish_one(idx: int) -> None:
+                await client.publish("test.burst", b"%010d" % idx + padding)
+
+            tasks = [asyncio.create_task(publish_one(i)) for i in range(count)]
+            await asyncio.sleep(0.05)
+            release_reads.set()
+            await asyncio.gather(*tasks)
+            await client.flush(timeout=5.0)
+        finally:
+            await client.close()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert len(received_ids) == count
+    assert sorted(received_ids) == list(range(count))
+
+
+@pytest.mark.asyncio
+async def test_force_flush_failed_write_does_not_requeue_batch():
+    """A detached batch whose write fails is not sent again on a later flush."""
+    writes: list[bytes] = []
+    fail_first = True
+
+    class FlakyConnection:
+        def is_connected(self) -> bool:
+            return True
+
+        async def write(self, data: bytes) -> None:
+            nonlocal fail_first
+            if fail_first:
+                fail_first = False
+                raise ConnectionError("simulated write failure")
+            writes.append(data)
+
+    from nats.client import Client
+    from nats.client.protocol.types import ServerInfo
+
+    server_info = ServerInfo(
+        server_id="test",
+        server_name="test",
+        version="2.0.0",
+        proto=1,
+        go="go1.20",
+        host="127.0.0.1",
+        port=4222,
+        headers=True,
+        max_payload=1048576,
+    )
+    client = Client(FlakyConnection(), server_info, servers=["nats://127.0.0.1:4222"])  # type: ignore[arg-type]
+    client._pending_messages.append(b"PUB first 1\r\na\r\n")
+    client._pending_bytes = len(client._pending_messages[0])
+
+    with pytest.raises(ConnectionError, match="simulated write failure"):
+        await client._force_flush()
+
+    assert client._pending_messages == []
+    assert client._pending_bytes == 0
+
+    client._pending_messages.append(b"PUB second 1\r\nb\r\n")
+    client._pending_bytes = len(client._pending_messages[0])
+    await client._force_flush()
+
+    assert writes == [b"PUB second 1\r\nb\r\n"]

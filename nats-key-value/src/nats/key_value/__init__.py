@@ -590,6 +590,9 @@ class KeyValue:
     async def purge_deletes(self, *, older_than: timedelta = timedelta(minutes=30)) -> None:
         """Remove old delete and purge markers.
 
+        A key recreated after a marker is preserved, including when a new
+        revision is written while this scan is in progress.
+
         Args:
             older_than: Only remove markers older than this duration.
                        Use a negative value to remove all markers regardless of age.

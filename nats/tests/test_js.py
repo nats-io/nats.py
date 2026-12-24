@@ -5423,7 +5423,7 @@ class ObjectStoreTest(SingleJetStreamServerTestCase):
             payload = b"x" * (OBJ_DEFAULT_CHUNK_SIZE + 1)
             for size in (None, 0):
                 with self.subTest(max_chunk_size=size):
-                    meta = api.ObjectMeta(options=api.ObjectMetaOptions(max_chunk_size=size))
+                    meta = nats.js.api.ObjectMeta(options=nats.js.api.ObjectMetaOptions(max_chunk_size=size))
                     info = await store.put("file", payload, meta=meta)
                     assert info.size == len(payload)
                     assert info.chunks == 2

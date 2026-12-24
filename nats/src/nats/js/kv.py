@@ -18,8 +18,9 @@ import asyncio
 import datetime
 import logging
 import re
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Mapping, Optional
 
 import nats.errors
 import nats.js.errors
@@ -35,9 +36,21 @@ MSG_ROLLUP_SUBJECT = "sub"
 # Introduced in nats-server 2.11: server-placed markers use this header instead of KV-Operation.
 KV_MARKER_REASON = "Nats-Marker-Reason"
 
+_MARKER_OPERATIONS = {"MaxAge": KV_PURGE, "Purge": KV_PURGE, "Remove": KV_DEL}
+
 logger = logging.getLogger(__name__)
 
 VALID_KEY_RE = re.compile(r"^[-/_=\.a-zA-Z0-9]+$")
+
+
+def _operation_from_headers(headers: Optional[Mapping[str, str]]) -> Optional[str]:
+    """Explicit KV operations take precedence over server marker reasons."""
+    if not headers:
+        return None
+    operation = headers.get(KV_OP)
+    if operation is not None:
+        return operation
+    return _MARKER_OPERATIONS.get(headers.get(KV_MARKER_REASON, ""))
 
 
 def _is_key_valid(key: str) -> bool:
@@ -149,6 +162,14 @@ class KeyValue:
         self._js = js
         self._direct = direct
 
+        # KV mutations publish through the JetStream API prefix when the
+        # context targets a non-default domain (nats.go useJSPfx behavior):
+        # "$JS.<domain>.API.$KV.<bucket>.<key>". Reads and watchers keep the
+        # local data subject since stream subjects are not prefixed.
+        self._mutation_pre = pre
+        if js._prefix != api.DEFAULT_PREFIX:
+            self._mutation_pre = f"{js._prefix}.{pre}"
+
     async def get(self, key: str, revision: Optional[int] = None, validate_keys: bool = True) -> Entry:
         """
         get returns the latest value for the key.
@@ -197,11 +218,9 @@ class KeyValue:
             operation=None,
         )
 
-        # Check headers to see if deleted or purged.
-        if msg.headers:
-            op = msg.headers.get(KV_OP, None)
-            if op == KV_DEL or op == KV_PURGE:
-                raise nats.js.errors.KeyDeletedError(entry, op)
+        op = _operation_from_headers(msg.headers)
+        if op in (KV_DEL, KV_PURGE):
+            raise nats.js.errors.KeyDeletedError(entry, op)
 
         return entry
 
@@ -219,7 +238,7 @@ class KeyValue:
         if validate_keys and not _is_key_valid(key):
             raise nats.js.errors.InvalidKeyError(key)
 
-        pa = await self._js.publish(f"{self._pre}{key}", value)
+        pa = await self._js.publish(f"{self._mutation_pre}{key}", value)
         return pa.seq
 
     async def create(self, key: str, value: bytes, validate_keys: bool = True, msg_ttl: Optional[float] = None) -> int:
@@ -292,7 +311,7 @@ class KeyValue:
 
         pa = None
         try:
-            pa = await self._js.publish(f"{self._pre}{key}", value, headers=hdrs, msg_ttl=msg_ttl)
+            pa = await self._js.publish(f"{self._mutation_pre}{key}", value, headers=hdrs, msg_ttl=msg_ttl)
         except nats.js.errors.APIError as err:
             # Check for a BadRequest::KeyWrongLastSequenceError error code.
             # 10071: JSStreamWrongLastSequenceErrF
@@ -336,7 +355,14 @@ class KeyValue:
         if last and last > 0:
             hdrs[api.Header.EXPECTED_LAST_SUBJECT_SEQUENCE] = str(last)
 
-        await self._js.publish(f"{self._pre}{key}", headers=hdrs)
+        try:
+            await self._js.publish(f"{self._mutation_pre}{key}", headers=hdrs)
+        except nats.js.errors.APIError as err:
+            # Same wrong last sequence error codes as in update().
+            if err.err_code in (10071, 10164):
+                raise nats.js.errors.KeyWrongLastSequenceError(description=err.description)
+            else:
+                raise err
         return True
 
     async def purge(self, key: str, msg_ttl: Optional[float] = None) -> bool:
@@ -349,7 +375,7 @@ class KeyValue:
         hdrs = {}
         hdrs[KV_OP] = KV_PURGE
         hdrs[api.Header.ROLLUP] = MSG_ROLLUP_SUBJECT
-        await self._js.publish(f"{self._pre}{key}", headers=hdrs, msg_ttl=msg_ttl)
+        await self._js.publish(f"{self._mutation_pre}{key}", headers=hdrs, msg_ttl=msg_ttl)
         return True
 
     async def purge_deletes(self, olderthan: int = 30 * 60) -> bool:
@@ -360,12 +386,21 @@ class KeyValue:
 
         watcher = await self.watchall()
         delete_markers = []
-        async for update in watcher:
-            if update is None:
-                break
+        try:
+            async for update in watcher:
+                if update is None:
+                    break
 
-            if update.operation == KV_DEL or update.operation == KV_PURGE:
-                delete_markers.append(update)
+                if update.operation == KV_DEL or update.operation == KV_PURGE:
+                    delete_markers.append(update)
+        except BaseException:
+            # Cleanup must not replace the operation's failure or cancellation.
+            with suppress(Exception):
+                await watcher.stop()
+            raise
+        else:
+            with suppress(nats.errors.ConnectionClosedError, nats.errors.BadSubscriptionError):
+                await watcher.stop()
 
         for entry in delete_markers:
             keep = 0
@@ -447,30 +482,33 @@ class KeyValue:
         )
         keys = []
 
-        # Check consumer info and make sure filters are applied correctly
         try:
+            # Check consumer info and make sure filters are applied correctly
             consumer_info = await watcher._sub.consumer_info()
             if consumer_info and filters:
                 # If NATS server < 2.10, filters might be ignored.
                 if consumer_info.config.filter_subject != ">":
                     logger.warning("Server may ignore filters if version is < 2.10.")
-        except Exception as e:
-            raise e
+            async for key in watcher:
+                # None entry is used to signal that there is no more info.
+                if not key:
+                    break
 
-        async for key in watcher:
-            # None entry is used to signal that there is no more info.
-            if not key:
-                break
-
-            # Apply filters if any were provided
-            if filters:
-                if any(f in key.key for f in filters):
+                # Apply filters if any were provided
+                if filters:
+                    if any(f in key.key for f in filters):
+                        keys.append(key.key)
+                else:
+                    # No filters provided, append all keys
                     keys.append(key.key)
-            else:
-                # No filters provided, append all keys
-                keys.append(key.key)
-
-        await watcher.stop()
+        except BaseException:
+            # Cleanup must not replace the operation's failure or cancellation.
+            with suppress(Exception):
+                await watcher.stop()
+            raise
+        else:
+            with suppress(nats.errors.ConnectionClosedError, nats.errors.BadSubscriptionError):
+                await watcher.stop()
 
         if not keys:
             raise nats.js.errors.NoKeysError
@@ -485,13 +523,20 @@ class KeyValue:
 
         entries = []
 
-        async for entry in watcher:
-            # None entry is used to signal that there is no more info.
-            if not entry:
-                break
-            entries.append(entry)
-
-        await watcher.stop()
+        try:
+            async for entry in watcher:
+                # None entry is used to signal that there is no more info.
+                if not entry:
+                    break
+                entries.append(entry)
+        except BaseException:
+            # Cleanup must not replace the operation's failure or cancellation.
+            with suppress(Exception):
+                await watcher.stop()
+            raise
+        else:
+            with suppress(nats.errors.ConnectionClosedError, nats.errors.BadSubscriptionError):
+                await watcher.stop()
 
         if not entries:
             raise nats.js.errors.NoKeysError
@@ -522,28 +567,12 @@ class KeyValue:
                 await asyncio.wait_for(init_setup, timeout=self._js._timeout)
 
             meta = msg.metadata
-            op = None
-            if msg.header and KV_OP in msg.header:
-                op = msg.header.get(KV_OP)
-            elif msg.header and KV_MARKER_REASON in msg.header:
-                # nats-server 2.11+: server-placed TTL/age expiry markers use
-                # Nats-Marker-Reason instead of KV-Operation.
-                reason = msg.header.get(KV_MARKER_REASON)
-                if reason in ("MaxAge", "Purge"):
-                    op = KV_PURGE
-                elif reason == "Remove":
-                    op = KV_DEL
-                else:
-                    # Unknown future reason — skip silently rather than emitting
-                    # an entry with operation=None that callers can't distinguish
-                    # from a regular value update.
-                    if meta.num_pending == 0 and not watcher._init_done:
-                        await watcher._updates.put(None)
-                        watcher._init_done = True
-                    return
-
-            # keys() uses this
-            if ignore_deletes and op in (KV_PURGE, KV_DEL):
+            headers = msg.header
+            op = _operation_from_headers(headers)
+            # An unknown server marker must not appear as a put. A skipped
+            # delivery can still complete the initial snapshot.
+            unknown_marker = op is None and headers is not None and KV_MARKER_REASON in headers
+            if unknown_marker or (ignore_deletes and op in (KV_PURGE, KV_DEL)):
                 if meta.num_pending == 0 and not watcher._init_done:
                     await watcher._updates.put(None)
                     watcher._init_done = True

@@ -79,7 +79,8 @@ class PullMessageBatch(MessageBatch):
         self._jetstream = jetstream
         self._terminated = False
         self._error = None
-        self._deadline = time.time() + max_wait if max_wait is not None else None
+        # ADR-37: allow replies still in transit to arrive after server expiry.
+        self._deadline = time.time() + max_wait + 1.0 if max_wait is not None else None
         self._heartbeat = heartbeat
         self._heartbeat_deadline = time.time() + (heartbeat * 2) if heartbeat is not None else None
         self._heartbeat_paused = False
@@ -291,8 +292,8 @@ class PullMessageStream(MessageStream):
         self._priority = priority
         self._heartbeat_paused = False
         self._heartbeat_remaining = None
-        # Set thresholds with defaults to 50% if not specified
-        self._threshold_messages = threshold_messages if threshold_messages is not None else batch // 2
+        # Default thresholds to 50%, rounding messages up so a batch of one still refills.
+        self._threshold_messages = threshold_messages if threshold_messages is not None else (batch + 1) // 2
         self._threshold_bytes = (
             threshold_bytes
             if threshold_bytes is not None and max_bytes is not None
@@ -639,7 +640,8 @@ class PullConsumer(Consumer):
         """Fetch the next single message from the consumer.
 
         Args:
-            max_wait: Maximum time to wait for a message in seconds
+            max_wait: Server request expiry in seconds. The client allows an extra
+                      second for replies in transit.
             heartbeat: Heartbeat interval in seconds
             min_ack_pending: Minimum number of unacknowledged messages that can be pending
             min_pending: Minimum number of messages that should be pending in the stream
@@ -700,7 +702,7 @@ class PullConsumer(Consumer):
             priority_group: Priority group for message fetching
             priority: Priority level (0-9, lower is higher priority). Requires priority_group
                      and consumer with PriorityPolicyPrioritized.
-            threshold_messages: Refill threshold for messages (default: max_messages // 2).
+            threshold_messages: Refill threshold for messages (default: half of max_messages, rounded up).
                               When pending messages falls below this, a new batch is requested.
             threshold_bytes: Refill threshold for bytes (default: max_bytes // 2).
                            When pending bytes falls below this, a new batch is requested.
@@ -779,7 +781,8 @@ class PullConsumer(Consumer):
         Args:
             max_messages: Maximum number of messages to fetch (mutually exclusive with max_bytes)
             max_bytes: Maximum bytes to fetch (mutually exclusive with max_messages)
-            max_wait: Maximum time to wait for messages in seconds
+            max_wait: Server request expiry in seconds. The client allows an extra
+                      second for replies in transit.
             heartbeat: Heartbeat interval in seconds
             min_ack_pending: Minimum number of unacknowledged messages that can be pending
             min_pending: Minimum number of messages that should be pending in the stream

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import base64
 import json
-from email.parser import BytesParser
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 from nats.errors import NoRespondersError
@@ -64,7 +63,6 @@ class JetStreamManager:
         self._prefix = prefix
         self._nc = conn
         self._timeout = timeout
-        self._hdr_parser = BytesParser()
 
     async def account_info(self) -> api.AccountInfo:
         resp = await self._api_request(f"{self._prefix}.INFO", b"", timeout=self._timeout)
@@ -439,7 +437,7 @@ class JetStreamManager:
 
         if direct:
             # $JS.API.DIRECT.GET.KV_{stream_name}.$KV.TEST.{key}
-            if subject and (seq is None):
+            if subject and (seq is None) and not next:
                 # last_by_subject type request requires no payload.
                 data = ""
                 req_subject = f"{self._prefix}.DIRECT.GET.{stream_name}.{subject}"
@@ -458,13 +456,7 @@ class JetStreamManager:
         if raw_msg.hdrs:
             hdrs = base64.b64decode(raw_msg.hdrs)
             raw_headers = hdrs[NATS_HDR_LINE_SIZE + _CRLF_LEN_ :]
-            parsed_headers = self._hdr_parser.parsebytes(raw_headers)
-            headers = None
-            if len(parsed_headers.items()) > 0:
-                headers = {}
-                for k, v in parsed_headers.items():
-                    headers[k] = v
-            raw_msg.headers = headers
+            raw_msg.headers = self._nc._parse_header_lines(raw_headers) or None
 
         msg_data: Optional[bytes] = None
         if raw_msg.data:
@@ -522,6 +514,23 @@ class JetStreamManager:
         get_last_msg retrieves the last message from a stream.
         """
         return await self.get_msg(stream_name, subject=subject, direct=direct)
+
+    async def unpin_consumer(self, stream_name: str, consumer_name: str, group: str) -> None:
+        """
+        unpin_consumer releases the client currently pinned to a priority group
+        of a consumer using ``PriorityPolicy.PINNED``, so that the next pull
+        request from any client in that group is pinned instead.
+
+        :param stream_name: Name of the stream the consumer belongs to.
+        :param consumer_name: Name of the consumer.
+        :param group: Priority group to unpin.
+        """
+        _validate_stream_name(stream_name)
+        _validate_consumer_name(consumer_name)
+        req_subject = f"{self._prefix}.CONSUMER.UNPIN.{stream_name}.{consumer_name}"
+        req = {"group": group}
+        data = json.dumps(req)
+        await self._api_request(req_subject, data.encode())
 
     async def _api_request(
         self,

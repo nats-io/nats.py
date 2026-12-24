@@ -5,6 +5,7 @@ import os
 import signal
 import ssl
 import time
+from typing import List, Optional
 import unittest
 import urllib
 from unittest import mock
@@ -12,7 +13,7 @@ from unittest import mock
 import nats.errors
 import pytest
 from nats.aio.client import Client as NATS
-from nats.aio.client import ServerVersion, __version__
+from nats.aio.client import PING_PROTO, ServerVersion, __version__
 
 import nats
 from tests.utils import (
@@ -29,7 +30,268 @@ from tests.utils import (
 )
 
 
+@pytest.mark.asyncio
+async def test_connect_does_not_retry_permission_error():
+    nc = NATS()
+    attempts = 0
+
+    async def select_server():
+        pass
+
+    async def raise_permission_error():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError("credentials file is unreadable")
+        raise nats.errors.NoServersError
+
+    async def close(*args, **kwargs):
+        pass
+
+    nc._select_next_server = select_server
+    nc._process_connect_init = raise_permission_error
+    nc._close = close
+
+    with pytest.raises(PermissionError, match="credentials file is unreadable"):
+        await nc.connect(
+            servers=["nats://127.0.0.1:4222"],
+            max_reconnect_attempts=0,
+            user_credentials="unreadable.creds",
+        )
+
+    assert attempts == 1
+
+
+class _FakeTransport:
+    """Minimal Transport test double.
+
+    Records write() calls (handshake path) separately from writelines()
+    calls (pending buffer flushes). If info is set, readline() serves it
+    once then blocks, which parks a connect handshake awaiting PONG while
+    the client is still CONNECTING. If reset_on_drain is set, drain()
+    raises ConnectionResetError, modeling a peer that reset the
+    connection before close().
+    """
+
+    def __init__(self, info: Optional[bytes] = None, reset_on_drain: bool = False):
+        self.written: List[bytes] = []
+        self.batches: List[List[bytes]] = []
+        self._info = b"INFO " + info + b"\r\n" if info is not None else None
+        self._reset_on_drain = reset_on_drain
+        self.ping_sent = asyncio.Event()
+
+    async def connect(self, *args, **kwargs):
+        pass
+
+    async def connect_tls(self, *args, **kwargs):
+        pass
+
+    def write(self, payload: bytes):
+        self.written.append(payload)
+        if payload == PING_PROTO:
+            self.ping_sent.set()
+
+    def writelines(self, payload):
+        self.batches.append(list(payload))
+
+    async def read(self, buffer_size: int) -> bytes:
+        await asyncio.Event().wait()  # block until cancelled
+
+    async def readline(self) -> bytes:
+        if self._info is not None:
+            self._info, info = None, self._info
+            return info
+        await asyncio.Event().wait()  # block until cancelled
+
+    async def drain(self):
+        if self._reset_on_drain:
+            raise ConnectionResetError("connection reset by peer")
+
+    async def wait_closed(self):
+        pass
+
+    def close(self):
+        pass
+
+    def at_eof(self) -> bool:
+        return False
+
+
+@pytest.mark.asyncio
+async def test_close_during_connect_handshake_does_not_flush_pending():
+    # A command buffered while the connection is down must not be written
+    # into a transport whose handshake is still in flight: the server
+    # expects CONNECT next and rejects anything else with a protocol
+    # violation.
+    nc = NATS()
+    nc.options.update(
+        {
+            "verbose": False,
+            "pedantic": False,
+            "name": None,
+            "no_echo": None,
+            "token": None,
+            "user": None,
+            "password": None,
+            "tls_handshake_first": False,
+            "connect_timeout": 2,
+        }
+    )
+    transport = _FakeTransport(info=json.dumps({"max_payload": 1048576}).encode())
+    nc._transport = transport
+    nc._current_server = mock.Mock(tls_name=None, uri=urllib.parse.urlparse("nats://127.0.0.1:4222"))
+    nc._status = NATS.RECONNECTING
+
+    # A command that got buffered while the previous transport was down.
+    nc._pending.append(b"PUB stale 5\r\nstale\r\n")
+    nc._pending_data_size = len(b"PUB stale 5\r\nstale\r\n")
+
+    handshake = asyncio.create_task(nc._process_connect_init())
+    try:
+        # Wait until CONNECT and PING are written and the handshake is
+        # parked awaiting PONG.
+        await asyncio.wait_for(transport.ping_sent.wait(), 2)
+        assert nc.is_connecting
+
+        await nc.close()
+
+        # The half-handshaked transport must not receive the buffered command.
+        assert transport.batches == []
+    finally:
+        handshake.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await handshake
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,expected_batches",
+    [
+        # Final flush of pending commands: a peer that already reset the
+        # connection must not make close() raise.
+        (NATS.DISCONNECTED, [[b"PUB stale 5\r\nstale\r\n"]]),
+        # Handshake in flight: pending commands are not injected, and the
+        # drain of the handshake data must not raise either.
+        (NATS.CONNECTING, []),
+    ],
+    ids=["connected", "connecting"],
+)
+async def test_close_swallows_connection_reset_error(status, expected_batches):
+    nc = NATS()
+    nc._status = status
+    nc._current_server = mock.Mock(tls_name=None, uri=urllib.parse.urlparse("nats://127.0.0.1:4222"))
+    transport = _FakeTransport(reset_on_drain=True)
+    nc._transport = transport
+    nc._pending.append(b"PUB stale 5\r\nstale\r\n")
+    nc._pending_data_size = len(b"PUB stale 5\r\nstale\r\n")
+
+    await nc.close()
+
+    assert transport.batches == expected_batches
+
+
+class ClientReconnectPermissionErrorTest(unittest.IsolatedAsyncioTestCase):
+    async def test_reconnect_does_not_retry_permission_error(self):
+        nc = NATS()
+        nc._status = NATS.RECONNECTING
+        nc.options["dont_randomize"] = True
+        permission_error = PermissionError("credentials file is unreadable")
+        server = mock.Mock(reconnects=0)
+        nc._current_server = server
+        transport = mock.Mock()
+
+        async def select_server():
+            nc._current_server = server
+            nc._transport = transport
+
+        with mock.patch.object(nc, "_select_next_server", side_effect=select_server) as select:
+            with mock.patch.object(
+                nc, "_process_connect_init", side_effect=[permission_error, nats.errors.NoServersError()]
+            ) as connect_init:
+                with mock.patch.object(nc, "_error_cb", new_callable=mock.AsyncMock) as error_cb:
+                    with mock.patch.object(nc, "close") as close:
+                        with self.assertRaises(PermissionError) as raised:
+                            await nc._attempt_reconnect()
+
+                        self.assertIs(raised.exception, permission_error)
+                        select.assert_awaited_once()
+                        connect_init.assert_awaited_once()
+                        error_cb.assert_not_awaited()
+                        close.assert_not_awaited()
+                        self.assertEqual(server.reconnects, 0)
+                        self.assertEqual(nc.stats["reconnects"], 0)
+
+
 class ClientUtilsTest(unittest.TestCase):
+    def signed_client(self, jwt_auth=True):
+        nc = NATS()
+        nc.options.update(
+            verbose=False,
+            pedantic=False,
+            name=None,
+            no_echo=False,
+            user=None,
+            password=None,
+            token=None,
+        )
+        nc._auth_configured = True
+        nc._server_info["nonce"] = "test-nonce"
+        nc._signature_cb = mock.Mock(return_value=b"test-signature")
+        if jwt_auth:
+            nc._user_jwt_cb = mock.Mock(return_value=b"test-jwt")
+        else:
+            nc._public_nkey = "test-public-nkey"
+        return nc
+
+    def test_signed_connect_command_with_password(self):
+        for jwt_auth in (True, False):
+            for password in (None, "", "test-password"):
+                with self.subTest(jwt_auth=jwt_auth, password=password):
+                    nc = self.signed_client(jwt_auth)
+                    nc.options["password"] = password
+                    options = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+
+                    self.assertEqual(options["sig"], "test-signature")
+                    nc._signature_cb.assert_called_once_with("test-nonce")
+                    if jwt_auth:
+                        self.assertEqual(options["jwt"], "test-jwt")
+                    else:
+                        self.assertEqual(options["nkey"], "test-public-nkey")
+                    if password is None:
+                        self.assertNotIn("pass", options)
+                    else:
+                        self.assertEqual(options["pass"], password)
+                    self.assertNotIn("user", options)
+                    self.assertNotIn("auth_token", options)
+
+    def test_signed_connect_command_refreshes_password_callback(self):
+        for jwt_auth in (True, False):
+            with self.subTest(jwt_auth=jwt_auth):
+                nc = self.signed_client(jwt_auth)
+                password = mock.Mock(side_effect=["first-password", "next-password"])
+                nc.options["password"] = password
+
+                first = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+                second = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+
+                self.assertEqual(first["pass"], "first-password")
+                self.assertEqual(second["pass"], "next-password")
+                self.assertEqual(password.call_args_list, [mock.call(), mock.call()])
+
+    def test_signed_connect_command_with_password_and_token(self):
+        nc = self.signed_client()
+        nc.options["password"] = "test-password"
+        token = mock.Mock(return_value="test-token")
+        nc.options["token"] = token
+
+        options = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+
+        self.assertEqual(options["jwt"], "test-jwt")
+        self.assertEqual(options["sig"], "test-signature")
+        self.assertEqual(options["pass"], "test-password")
+        self.assertEqual(options["auth_token"], "test-token")
+        token.assert_called_once_with()
+
     def test_default_connect_command(self):
         nc = NATS()
         nc.options["verbose"] = False
@@ -549,6 +811,85 @@ class ClientTest(SingleServerTestCase):
         self.assertEqual(100, varz["in_bytes"])
 
     @async_test
+    async def test_publish_rejects_invalid_subject(self):
+        nc = NATS()
+        await nc.connect()
+
+        # Empty subjects and whitespace/CRLF are rejected client-side.
+        for subject in ["", " ", "foo bar", "foo\tbar", "foo\r\nbar", "foo\nbar"]:
+            with self.assertRaises(nats.errors.BadSubjectError):
+                await nc.publish(subject, b"payload")
+
+        # Whitespace/CRLF in the reply subject is rejected too.
+        for reply in ["foo bar", "foo\r\nbar"]:
+            with self.assertRaises(nats.errors.BadSubjectError):
+                await nc.publish("foo", b"payload", reply=reply)
+
+        # Token shape and wildcards are left to the server on publish.
+        for subject in ["foo.*", "foo.>", ".foo", "foo..bar"]:
+            await nc.publish(subject, b"payload")
+        await nc.flush()
+
+        await nc.close()
+
+    @async_test
+    async def test_request_rejects_invalid_subject(self):
+        nc = NATS()
+        await nc.connect()
+
+        for subject in ["", "foo bar", "foo\r\nbar"]:
+            with self.assertRaises(nats.errors.BadSubjectError):
+                await nc.request(subject, b"payload", timeout=0.5)
+            with self.assertRaises(nats.errors.BadSubjectError):
+                await nc.request(subject, b"payload", timeout=0.5, old_style=True)
+
+        await nc.close()
+
+    @async_test
+    async def test_subscribe_rejects_invalid_subject(self):
+        nc = NATS()
+        await nc.connect()
+
+        for subject in ["", "foo bar", "foo\r\nbar", ".foo", "foo..bar", "foo.>.bar", "foo.**", "foo.a>"]:
+            with self.assertRaises(nats.errors.BadSubjectError):
+                await nc.subscribe(subject)
+
+        for queue in ["q with space", "q\r\n"]:
+            with self.assertRaises(nats.errors.BadSubjectError):
+                await nc.subscribe("foo", queue=queue)
+
+        # Standard wildcards are accepted.
+        for subject in ["foo.*", "foo.*.bar", "foo.>", "foo.bar.>"]:
+            sub = await nc.subscribe(subject)
+            await sub.unsubscribe()
+
+        # Queue shape beyond whitespace/CRLF is left to the server.
+        for queue in ["workers.east", "q*", "q>"]:
+            sub = await nc.subscribe("foo", queue=queue)
+            await sub.unsubscribe()
+        await nc.flush()
+
+        await nc.close()
+
+    @async_test
+    async def test_skip_subject_validation(self):
+        nc = NATS()
+        await nc.connect(skip_subject_validation=True)
+
+        # Validation is skipped, so nothing is raised before the wire write.
+        await nc.publish("foo bar", b"payload")
+        sub = await nc.subscribe("foo..bar", queue="q with space")
+        await sub.unsubscribe()
+
+        # Empty subjects are still rejected.
+        with self.assertRaises(nats.errors.BadSubjectError):
+            await nc.publish("", b"payload")
+        with self.assertRaises(nats.errors.BadSubjectError):
+            await nc.subscribe("")
+
+        await nc.close()
+
+    @async_test
     async def test_rtt(self):
         nc = NATS()
         await nc.connect()
@@ -721,7 +1062,8 @@ class ClientTest(SingleServerTestCase):
             if not done.done():
                 done.set_result(nc.last_error)
 
-        nc = await nats.connect(closed_cb=closed_cb, error_cb=err_cb)
+        # Skip client-side validation so the invalid subject reaches the server.
+        nc = await nats.connect(closed_cb=closed_cb, error_cb=err_cb, skip_subject_validation=True)
         sub = await nc.subscribe("foo.")
         res = await asyncio.wait_for(done, 1)
         nats_error = done.result()
@@ -859,6 +1201,47 @@ class ClientTest(SingleServerTestCase):
         await asyncio.sleep(1)
         self.assertEqual(2, len(msgs))
         await nc.drain()
+
+    @async_test
+    async def test_subscribe_auto_unsub_processes_queued_messages(self):
+        nc = await nats.connect()
+        first_started = asyncio.Event()
+        finish_first = asyncio.Event()
+        received = []
+
+        async def handler(msg):
+            if msg.data == b"first":
+                first_started.set()
+                await finish_first.wait()
+            else:
+                await asyncio.sleep(0)
+            received.append(msg.data)
+
+        try:
+            sub = await nc.subscribe("tests.queued", cb=handler)
+            await sub.unsubscribe(limit=2)
+            await nc.flush()
+            await nc.publish("tests.queued", b"first")
+            await nc.publish("tests.queued", b"second")
+            await nc.flush()
+            await asyncio.wait_for(first_started.wait(), 1)
+
+            async def second_is_queued():
+                while sub.pending_msgs == 0:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(second_is_queued(), 1)
+            self.assertEqual(1, sub.pending_msgs)
+
+            finish_first.set()
+            task = sub._wait_for_msgs_task
+            assert task is not None
+            await asyncio.wait_for(task, 1)
+            self.assertEqual([b"first", b"second"], received)
+            self.assertEqual(0, sub.pending_msgs)
+        finally:
+            finish_first.set()
+            await nc.close()
 
     @async_test
     async def test_subscribe_iterate_next_msg(self):
@@ -1157,6 +1540,76 @@ class ClientTest(SingleServerTestCase):
         await nc.close()
 
     @async_test
+    async def test_old_style_requests_interrupted_by_close(self):
+        nc = NATS()
+        received = []
+        requests_received = asyncio.Event()
+        requests = []
+
+        async def no_reply(msg):
+            received.append(msg)
+            if len(received) == 3:
+                requests_received.set()
+
+        await nc.connect()
+        try:
+            await nc.subscribe("old.request.close", cb=no_reply)
+            await nc.flush()
+            requests = [
+                asyncio.create_task(nc.request("old.request.close", b"please", timeout=30, old_style=True))
+                for _ in range(3)
+            ]
+            await asyncio.wait_for(requests_received.wait(), 1)
+            self.assertTrue(all(not task.done() for task in requests))
+
+            await nc.close()
+
+            # A long request timeout must not delay connection shutdown.
+            results = await asyncio.wait_for(asyncio.gather(*requests, return_exceptions=True), 1)
+            for result in results:
+                self.assertIsInstance(result, nats.errors.ConnectionClosedError)
+            self.assertEqual({}, nc._subs)
+        finally:
+            for task in requests:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
+            await nc.close()
+
+    @async_test
+    async def test_old_style_request_cancelled_before_close(self):
+        nc = NATS()
+        request_received = asyncio.Event()
+        request = None
+
+        async def no_reply(msg):
+            request_received.set()
+
+        await nc.connect()
+        try:
+            await nc.subscribe("old.request.cancel", cb=no_reply)
+            await nc.flush()
+            request = asyncio.create_task(nc.request("old.request.cancel", b"please", timeout=30, old_style=True))
+            await asyncio.wait_for(request_received.wait(), 1)
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+
+            # Cancelled request futures can still be in the subscription map.
+            futures = [sub._future for sub in nc._subs.values() if sub._future is not None]
+            self.assertEqual(1, len(futures))
+            self.assertTrue(futures[0].cancelled())
+            await nc.close()
+            self.assertTrue(nc.is_closed)
+            self.assertEqual({}, nc._subs)
+        finally:
+            if request is not None:
+                if not request.done():
+                    request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+            await nc.close()
+
+    @async_test
     async def test_new_style_request(self):
         nc = NATS()
         msgs = []
@@ -1248,6 +1701,28 @@ class ClientTest(SingleServerTestCase):
         await nc.close()
 
     @async_test
+    async def test_authentication_expired_uses_reconnect_path(self):
+        nc = NATS()
+        processed_errors: List[Exception] = []
+        closed_statuses: List[int] = []
+
+        async def process_op_err(error: Exception) -> None:
+            processed_errors.append(error)
+
+        async def close(status: int, do_cbs: bool = True) -> None:
+            closed_statuses.append(status)
+
+        nc._process_op_err = process_op_err
+        nc._close = close
+
+        await nc._process_err("'user authentication expired'")
+
+        self.assertEqual(1, len(processed_errors))
+        self.assertIsInstance(processed_errors[0], nats.errors.AuthenticationExpiredError)
+        self.assertEqual("nats: authentication expired", str(processed_errors[0]))
+        self.assertEqual([], closed_statuses)
+
+    @async_test
     async def test_pending_data_size_tracking(self):
         nc = NATS()
         await nc.connect()
@@ -1312,6 +1787,119 @@ class ClientTest(SingleServerTestCase):
         self.assertEqual(0, err_count)
 
     @async_test
+    async def test_disconnected_cb_sees_disconnect_error_when_reconnecting(self):
+        nc = NATS()
+        disconnected = asyncio.Event()
+        seen = {}
+
+        async def disconnected_cb():
+            seen["last_error"] = nc.last_error
+            disconnected.set()
+
+        async def error_cb(e):
+            pass
+
+        await nc.connect(
+            disconnected_cb=disconnected_cb,
+            error_cb=error_cb,
+            allow_reconnect=True,
+            max_reconnect_attempts=1,
+            reconnect_time_wait=0.1,
+        )
+        await asyncio.get_running_loop().run_in_executor(None, self.server_pool[0].stop)
+        await asyncio.wait_for(disconnected.wait(), timeout=5)
+
+        self.assertIsInstance(seen["last_error"], (nats.errors.UnexpectedEOF, OSError))
+        await nc.close()
+
+    @async_test
+    async def test_disconnected_cb_sees_no_error_on_force_reconnect(self):
+        nc = NATS()
+        disconnected = asyncio.Event()
+        reconnected = asyncio.Event()
+        seen = {}
+
+        async def disconnected_cb():
+            seen["last_error"] = nc.last_error
+            disconnected.set()
+
+        async def reconnected_cb():
+            reconnected.set()
+
+        await nc.connect(
+            disconnected_cb=disconnected_cb,
+            reconnected_cb=reconnected_cb,
+            allow_reconnect=True,
+            reconnect_time_wait=0.1,
+        )
+        await nc.force_reconnect()
+        await asyncio.wait_for(disconnected.wait(), timeout=5)
+        await asyncio.wait_for(reconnected.wait(), timeout=5)
+
+        self.assertIsNone(seen["last_error"])
+        self.assertIsNone(nc.last_error)
+        await nc.close()
+
+    @async_test
+    async def test_callback_exception_does_not_break_close(self):
+        """
+        When a user callback raises an exception, the client should
+        log the error and continue rather than breaking the close flow.
+        See https://github.com/nats-io/nats.py/issues/204
+        """
+        nc = NATS()
+        callback_calls = []
+
+        async def bad_disconnected_cb():
+            callback_calls.append("disconnected")
+            raise RuntimeError("broken disconnected callback")
+
+        async def bad_closed_cb():
+            callback_calls.append("closed")
+            raise RuntimeError("broken closed callback")
+
+        await nc.connect(
+            disconnected_cb=bad_disconnected_cb,
+            closed_cb=bad_closed_cb,
+        )
+
+        # close() should complete without raising despite broken callbacks.
+        with self.assertLogs("nats.aio.client", level="ERROR") as logs:
+            await nc.close()
+
+        self.assertTrue(nc.is_closed)
+        self.assertEqual(callback_calls, ["disconnected", "closed"])
+        self.assertIn("nats: error in disconnected callback", "\n".join(logs.output))
+        self.assertIn("nats: error in closed callback", "\n".join(logs.output))
+
+    @async_test
+    async def test_error_callback_exception_does_not_break_process_err(self):
+        """
+        When the error callback itself raises, the client should log
+        and finish processing the server error.
+        See https://github.com/nats-io/nats.py/issues/204
+        """
+        nc = NATS()
+        error_cb_calls = 0
+
+        async def bad_error_cb(e):
+            nonlocal error_cb_calls
+            error_cb_calls += 1
+            raise RuntimeError("broken error callback")
+
+        await nc.connect(error_cb=bad_error_cb)
+
+        # Trigger an error callback via a permissions violation error message.
+        # This should not raise even though the error_cb throws.
+        with self.assertLogs("nats.aio.client", level="ERROR") as logs:
+            await nc._process_err('permissions violation for subscription to "test"')
+
+        self.assertEqual(error_cb_calls, 1)
+        self.assertIn("nats: error in error callback", "\n".join(logs.output))
+
+        await nc.close()
+
+    @async_test
     async def test_flush_and_close_after_task_cancellation(self):
         """
         Simulate what Python < 3.11 does on CTRL-C: cancel all running tasks.
@@ -1342,6 +1930,68 @@ class ClientTest(SingleServerTestCase):
             await asyncio.wait_for(nc.close(), timeout=2)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             self.fail("close() should not hang after internal tasks are cancelled")
+
+    @async_test
+    async def test_pong_after_flush_cancelled_keeps_read_loop_alive(self):
+        """
+        A flush() cancelled by its caller while awaiting the PONG leaves its
+        future in _pongs. The PONG arriving afterwards must not kill the read loop.
+        """
+        nc = NATS()
+        await nc.connect()
+        msgs = []
+
+        async def cb(msg):
+            msgs.append(msg)
+
+        await nc.subscribe("foo", cb=cb)
+        await nc.flush()
+
+        # Cancel after the PING has been sent but before the PONG is processed.
+        task = asyncio.create_task(nc.flush())
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.1)
+
+        self.assertFalse(nc._reading_task.done())
+        await nc.publish("foo", b"bar")
+        await nc.flush(timeout=1)
+        await asyncio.sleep(0.1)
+        self.assertEqual(1, len(msgs))
+        await nc.close()
+
+    @async_test
+    async def test_pong_after_flush_timeout_keeps_read_loop_alive(self):
+        """
+        A flush() that times out cancels its future but leaves it in _pongs.
+        The late PONG must not kill the read loop, and later flushes must
+        still be matched to their own PONGs.
+        """
+        nc = NATS()
+        await nc.connect()
+        msgs = []
+
+        async def cb(msg):
+            msgs.append(msg)
+
+        await nc.subscribe("foo", cb=cb)
+        await nc.flush()
+
+        # Same as flush() on timeout: PING sent, future cancelled, PONG arrives later.
+        future = asyncio.get_running_loop().create_future()
+        await nc._send_ping(future)
+        future.cancel()
+        await asyncio.sleep(0.1)
+
+        self.assertFalse(nc._reading_task.done())
+        self.assertEqual(0, len(nc._pongs))
+        await nc.publish("foo", b"bar")
+        await nc.flush(timeout=1)
+        await asyncio.sleep(0.1)
+        self.assertEqual(1, len(msgs))
+        await nc.close()
 
     @async_test
     async def test_connect_after_close(self):
@@ -1411,6 +2061,41 @@ class ClientTest(SingleServerTestCase):
         await asyncio.wait_for(future, 1)
         await nc2.close()
         self.assertEqual(total_received, 200)
+
+    @async_test
+    async def test_error_callback_exception_does_not_break_subscription(self):
+        """
+        When both the message handler and error callback raise,
+        the subscription task should continue processing messages.
+        See https://github.com/nats-io/nats.py/issues/287
+        """
+        nc = NATS()
+        handler_calls = 0
+        handled_twice = asyncio.Event()
+
+        async def bad_handler(msg):
+            nonlocal handler_calls
+            handler_calls += 1
+            if handler_calls == 2:
+                handled_twice.set()
+            raise RuntimeError("bad handler")
+
+        async def bad_error_cb(e):
+            raise RuntimeError("bad error callback")
+
+        await nc.connect(error_cb=bad_error_cb)
+        sub = await nc.subscribe("test", cb=bad_handler)
+        with self.assertLogs("nats.aio.client", level="ERROR") as logs:
+            await nc.publish("test", b"hello")
+            await nc.publish("test", b"world")
+            await nc.flush()
+            await asyncio.wait_for(handled_twice.wait(), timeout=1)
+
+        self.assertEqual(handler_calls, 2)
+        self.assertFalse(sub._wait_for_msgs_task.done())
+        self.assertIn("nats: error in error callback", "\n".join(logs.output))
+
+        await nc.close()
 
 
 class ClientReconnectTest(MultiServerAuthTestCase):
@@ -3352,6 +4037,33 @@ class NoAuthUserClientTest(NoAuthUserServerTestCase):
 
 
 class ClientDisconnectTest(SingleServerTestCase):
+    @async_test
+    async def test_reconnect_on_unexpected_read_loop_error(self):
+        reconnected = asyncio.Future()
+
+        async def reconnected_cb():
+            if not reconnected.done():
+                reconnected.set_result(True)
+
+        nc = await nats.connect(reconnected_cb=reconnected_cb, reconnect_time_wait=0.1)
+        await nc.subscribe("foo")
+        await nc.flush()
+
+        parse = nc._ps.parse
+
+        async def failing_parse(data=b""):
+            nc._ps.parse = parse
+            raise TypeError("unexpected")
+
+        nc._ps.parse = failing_parse
+        with self.assertLogs("nats.aio.client", level="ERROR"):
+            await nc.publish("foo", b"bar")
+            await asyncio.wait_for(reconnected, 5)
+
+        self.assertTrue(nc.is_connected)
+        await nc.flush()
+        await nc.close()
+
     @async_test
     async def test_close_while_disconnected(self):
         reconnected = asyncio.Future()

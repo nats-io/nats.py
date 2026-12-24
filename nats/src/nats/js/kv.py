@@ -20,7 +20,7 @@ import logging
 import re
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Mapping, Optional
 
 import nats.errors
 import nats.js.errors
@@ -36,9 +36,21 @@ MSG_ROLLUP_SUBJECT = "sub"
 # Introduced in nats-server 2.11: server-placed markers use this header instead of KV-Operation.
 KV_MARKER_REASON = "Nats-Marker-Reason"
 
+_MARKER_OPERATIONS = {"MaxAge": KV_PURGE, "Purge": KV_PURGE, "Remove": KV_DEL}
+
 logger = logging.getLogger(__name__)
 
 VALID_KEY_RE = re.compile(r"^[-/_=\.a-zA-Z0-9]+$")
+
+
+def _operation_from_headers(headers: Optional[Mapping[str, str]]) -> Optional[str]:
+    """Explicit KV operations take precedence over server marker reasons."""
+    if not headers:
+        return None
+    operation = headers.get(KV_OP)
+    if operation is not None:
+        return operation
+    return _MARKER_OPERATIONS.get(headers.get(KV_MARKER_REASON, ""))
 
 
 def _is_key_valid(key: str) -> bool:
@@ -206,18 +218,9 @@ class KeyValue:
             operation=None,
         )
 
-        # Check headers to see if deleted or purged.
-        if msg.headers:
-            op = msg.headers.get(KV_OP, None)
-            if op is None:
-                # Markers placed by the server, e.g. when a key expires, have no KV-Operation.
-                reason = msg.headers.get(KV_MARKER_REASON, None)
-                if reason in ("MaxAge", "Purge"):
-                    op = KV_PURGE
-                elif reason == "Remove":
-                    op = KV_DEL
-            if op == KV_DEL or op == KV_PURGE:
-                raise nats.js.errors.KeyDeletedError(entry, op)
+        op = _operation_from_headers(msg.headers)
+        if op in (KV_DEL, KV_PURGE):
+            raise nats.js.errors.KeyDeletedError(entry, op)
 
         return entry
 
@@ -564,28 +567,12 @@ class KeyValue:
                 await asyncio.wait_for(init_setup, timeout=self._js._timeout)
 
             meta = msg.metadata
-            op = None
-            if msg.header and KV_OP in msg.header:
-                op = msg.header.get(KV_OP)
-            elif msg.header and KV_MARKER_REASON in msg.header:
-                # nats-server 2.11+: server-placed TTL/age expiry markers use
-                # Nats-Marker-Reason instead of KV-Operation.
-                reason = msg.header.get(KV_MARKER_REASON)
-                if reason in ("MaxAge", "Purge"):
-                    op = KV_PURGE
-                elif reason == "Remove":
-                    op = KV_DEL
-                else:
-                    # Unknown future reason — skip silently rather than emitting
-                    # an entry with operation=None that callers can't distinguish
-                    # from a regular value update.
-                    if meta.num_pending == 0 and not watcher._init_done:
-                        await watcher._updates.put(None)
-                        watcher._init_done = True
-                    return
-
-            # keys() uses this
-            if ignore_deletes and op in (KV_PURGE, KV_DEL):
+            headers = msg.header
+            op = _operation_from_headers(headers)
+            # An unknown server marker must not appear as a put. A skipped
+            # delivery can still complete the initial snapshot.
+            unknown_marker = op is None and headers is not None and KV_MARKER_REASON in headers
+            if unknown_marker or (ignore_deletes and op in (KV_PURGE, KV_DEL)):
                 if meta.num_pending == 0 and not watcher._init_done:
                     await watcher._updates.put(None)
                     watcher._init_done = True

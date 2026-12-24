@@ -16,6 +16,7 @@ from hashlib import sha256
 from unittest import mock
 
 import nats.js.api
+import nats.js.kv
 import pytest
 from nats.aio.client import Client as NATS
 from nats.aio.errors import *
@@ -5133,6 +5134,45 @@ class KVTest(SingleJetStreamServerTestCase):
         await nc.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        ({"Nats-Marker-Reason": "MaxAge"}, "PURGE"),
+        ({"Nats-Marker-Reason": "Purge"}, "PURGE"),
+        ({"Nats-Marker-Reason": "Remove"}, "DEL"),
+        ({"KV-Operation": "DEL", "Nats-Marker-Reason": "Purge"}, "DEL"),
+        ({"KV-Operation": "PURGE", "Nats-Marker-Reason": "Remove"}, "PURGE"),
+        (None, None),
+    ],
+)
+async def test_kv_marker_get_and_watch_agree(headers, expected):
+    js = mock.Mock(_prefix=nats.js.api.DEFAULT_PREFIX)
+    msg = mock.Mock(subject="$KV.TEST.key", data=b"value", seq=1, headers=headers, header=headers)
+    msg.metadata.num_pending = 0
+    js.get_msg = mock.AsyncMock(return_value=msg)
+    sub = mock.Mock(delivered=0, unsubscribe=mock.AsyncMock())
+    sub.consumer_info = mock.AsyncMock(return_value=mock.Mock(num_pending=1))
+    js.subscribe = mock.AsyncMock(return_value=sub)
+    kv = nats.js.kv.KeyValue("TEST", "KV_TEST", "$KV.TEST.", js, direct=False)
+
+    if expected is None:
+        assert (await kv.get("key")).value == b"value"
+    else:
+        with pytest.raises(nats.js.errors.KeyNotFoundError) as exc:
+            await kv.get("key")
+        assert exc.value.op == expected
+
+    watcher = await kv.watch("key")
+    try:
+        deliver = js.subscribe.call_args.kwargs["cb"]
+        await deliver(msg)
+        assert (await watcher.updates(timeout=1)).operation == expected
+        assert await watcher.updates(timeout=1) is None
+    finally:
+        await watcher.stop()
+
+
 class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
     @async_test
     async def test_kv_limit_marker_ttl_roundtrip(self):
@@ -5157,7 +5197,7 @@ class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
         """An expired key is not found, and can be created again, while its marker remains."""
         nc = await nats.connect()
         server_version = nc.connected_server_version
-        if server_version.major == 2 and server_version.minor < 11:
+        if (server_version.major, server_version.minor) < (2, 11):
             await nc.close()
             pytest.skip("limit_marker_ttl requires nats-server v2.11.0 or later")
 

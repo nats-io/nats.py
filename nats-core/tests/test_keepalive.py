@@ -43,7 +43,7 @@ class _FreezingProxy:
         )
 
 
-async def _frozen_proxy_disconnect(server_port: int, name: str, publish_every: float | None) -> float:
+async def _frozen_proxy_disconnect(server_port: int, name: str, publish_every: float | None) -> None:
     proxy = _FreezingProxy(server_port)
     listener = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
     sockets = listener.sockets
@@ -74,7 +74,6 @@ async def _frozen_proxy_disconnect(server_port: int, name: str, publish_every: f
             pytest.fail(f"{name}: no disconnect after {DETECT_WITHIN + SLACK:.1f} s, status {client.status.name}")
         elapsed = time.monotonic() - frozen_at
         print(f"{name}: disconnect detected {elapsed:.1f} s after the freeze", flush=True)
-        return elapsed
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -93,8 +92,5 @@ async def test_frozen_proxy_disconnects_idle_and_publishing_clients():
     every 0.5s, each behind a proxy that freezes both directions without closing.
     """
     async with await run(port=0) as server:
-        idle = await _frozen_proxy_disconnect(server.port, "idle client", publish_every=None)
-        publishing = await _frozen_proxy_disconnect(server.port, "client publishing every 0.5 s", publish_every=0.5)
-
-    assert idle <= DETECT_WITHIN + SLACK
-    assert publishing <= DETECT_WITHIN + SLACK
+        await _frozen_proxy_disconnect(server.port, "idle client", publish_every=None)
+        await _frozen_proxy_disconnect(server.port, "client publishing every 0.5 s", publish_every=0.5)

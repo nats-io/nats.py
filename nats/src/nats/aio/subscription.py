@@ -259,8 +259,6 @@ class Subscription:
                 # Wait until no more messages are left,
                 # then cancel the subscription task.
                 await self._pending_queue.join()
-        except asyncio.CancelledError:
-            raise
         finally:
             self._closed = True
 

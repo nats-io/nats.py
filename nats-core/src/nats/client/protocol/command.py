@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import TYPE_CHECKING
+
+from nats.client.protocol.types import HEADER_NAME_RE
 
 if TYPE_CHECKING:
     from nats.client.protocol.types import ConnectInfo
-
-# Header names are printable ASCII (33 to 126) except the colon (ADR-4);
-# anything else, whitespace and CRLF in particular, is rejected outright.
-_HEADER_KEY_RE = re.compile(r"[!-9;-~]+")
 
 # Header values are trimmed and CR/LF/NUL are replaced by spaces so a value can
 # never terminate the header line or inject further protocol commands.
@@ -69,7 +66,7 @@ def encode_headers(headers: dict[str, str | list[str]]) -> bytes:
     """
     header_lines = ["NATS/1.0"]
     for key, value in headers.items():
-        if not _HEADER_KEY_RE.fullmatch(key):
+        if not HEADER_NAME_RE.fullmatch(key):
             msg = f"invalid header key: {key!r}"
             raise ValueError(msg)
         for item in value if isinstance(value, list) else [value]:

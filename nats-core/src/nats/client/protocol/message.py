@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol, cast, runtime_checkable
 
-from nats.client.protocol.types import ServerInfo
+from nats.client.protocol.types import HEADER_NAME_RE, ServerInfo
 
 if TYPE_CHECKING:
     pass
@@ -52,9 +51,6 @@ MIN_HMSG_ARGS: Final[int] = 4
 MIN_STATUS_PARTS: Final[int] = 2
 MIN_STATUS_PARTS_WITH_DESC: Final[int] = 3
 HEADER_VERSION: Final[str] = "NATS/1.0"
-
-# Header names are printable ASCII (33 to 126) except the colon (ADR-4).
-_HEADER_NAME_RE = re.compile(r"[!-9;-~]+")
 
 
 class Msg(NamedTuple):
@@ -164,7 +160,7 @@ def parse_headers(data: bytes) -> tuple[dict[str, list[str]], str | None, str | 
         key, value = line.split(":", 1)
         # Names carry no whitespace, so nothing may sit between the name and
         # the colon; only the value has optional surrounding whitespace.
-        if not _HEADER_NAME_RE.fullmatch(key):
+        if not HEADER_NAME_RE.fullmatch(key):
             msg = f"Invalid header name: {key!r}"
             raise ParseError(msg)
         if "\r" in value or "\n" in value:

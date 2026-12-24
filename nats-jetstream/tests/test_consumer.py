@@ -1300,3 +1300,101 @@ async def test_consumer_reset_below_start_seq_rejected(jetstream: JetStream):
 
     with pytest.raises(ConsumerInvalidResetError):
         await stream.reset_consumer("pinned", seq=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["ordinary", "write_error", "cancel_again", "concurrent_stop"])
+async def test_cancelled_stream_read_releases_heartbeat_callbacks(jetstream, client, monkeypatch, scenario):
+    stream = await jetstream.create_stream(name="cancel_read", subjects=["CANCELREAD.*"])
+    consumer = await stream.create_consumer(name="cancel_reader")
+    disconnected = list(client._disconnected_callbacks)
+    reconnected = list(client._reconnected_callbacks)
+    subscriptions = set(client._subscriptions)
+    messages = await consumer.messages(max_messages=10, heartbeat=5.0)
+    reading = asyncio.Event()
+    unsubscribing = asyncio.Event()
+    release = asyncio.Event()
+    next_message = messages._subscription.next
+    write = client._connection.write
+    attempts = 0
+
+    async def read():
+        reading.set()
+        return await next_message()
+
+    async def send(data):
+        nonlocal attempts
+        if data.startswith(b"UNSUB "):
+            attempts += 1
+            unsubscribing.set()
+            if scenario == "write_error":
+                raise ConnectionError("UNSUB failed")
+            if scenario in ("cancel_again", "concurrent_stop"):
+                await release.wait()
+        await write(data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(messages._subscription, "next", read)
+        patch.setattr(client._connection, "write", send)
+        reader = asyncio.create_task(anext(messages))
+        await asyncio.wait_for(reading.wait(), 2)
+        workers = messages._request_task, messages._heartbeat_task
+        reader.cancel()
+        try:
+            if scenario in ("cancel_again", "concurrent_stop"):
+                await asyncio.wait_for(unsubscribing.wait(), 2)
+                if scenario == "cancel_again":
+                    reader.cancel()
+                else:
+                    stopping = asyncio.create_task(messages.stop())
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(reader, 2)
+        if scenario == "concurrent_stop":
+            await asyncio.wait_for(stopping, 2)
+        assert not messages.is_active
+        assert all(task.done() for task in workers)
+        assert client._disconnected_callbacks == disconnected
+        assert client._reconnected_callbacks == reconnected
+        assert set(client._subscriptions) == subscriptions
+        assert await anext(messages, None) is None
+        await messages.stop()
+        assert attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_error", [False, True])
+async def test_heartbeat_final_delivery_releases_inbox(jetstream, client, monkeypatch, write_error):
+    stream = await jetstream.create_stream(name="final_delivery", subjects=["FINAL.*"])
+    consumer = await stream.create_consumer(name="final_reader", ack_policy="explicit")
+    await jetstream.publish("FINAL.one", b"first")
+    await jetstream.publish("FINAL.two", b"last")
+    disconnected = list(client._disconnected_callbacks)
+    reconnected = list(client._reconnected_callbacks)
+    subscriptions = set(client._subscriptions)
+    batch = await consumer.fetch(max_messages=2, max_wait=5, heartbeat=1)
+    first = await anext(batch)
+    assert first.data == b"first"
+    assert len(client._subscriptions) == len(subscriptions) + 1
+    await first.double_ack()
+
+    write = client._connection.write
+
+    async def fail_unsubscribe(data):
+        if data.startswith(b"UNSUB "):
+            raise ConnectionError("UNSUB failed")
+        await write(data)
+
+    with monkeypatch.context() as patch:
+        if write_error:
+            patch.setattr(client._connection, "write", fail_unsubscribe)
+        last = await anext(batch)
+    assert last.data == b"last"
+    assert client._disconnected_callbacks == disconnected
+    assert client._reconnected_callbacks == reconnected
+    assert set(client._subscriptions) == subscriptions
+    await last.double_ack()
+    assert await anext(batch, None) is None

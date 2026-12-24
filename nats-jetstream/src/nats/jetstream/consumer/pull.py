@@ -120,14 +120,12 @@ class PullMessageBatch(MessageBatch):
         return self
 
     async def __anext__(self) -> Message:
-        if self._terminated or self._pending_messages <= 0:
-            if not self._terminated:
-                self._terminated = True
-                self._deregister_callbacks()
-                await self._subscription.unsubscribe()
+        if self._terminated:
+            raise StopAsyncIteration
+        if self._pending_messages <= 0:
+            await self._finish()
             raise StopAsyncIteration
 
-        delivering = False
         try:
             while True:
                 # Check heartbeat timeout (ADR-37: warn at 2x idle_heartbeat)
@@ -219,21 +217,26 @@ class PullMessageBatch(MessageBatch):
                 )
 
                 self._pending_messages -= 1
-                delivering = True
+                if self._pending_messages == 0:
+                    # A caller taking exactly the requested batch will never
+                    # advance again. Cleanup failure must not lose the message.
+                    with contextlib.suppress(Exception):
+                        await self._finish()
                 return js_msg
         except (StopAsyncIteration, asyncio.TimeoutError):
+            await self._finish()
             raise StopAsyncIteration
-        finally:
-            # Any exit other than delivering a message terminates the batch:
-            # exhaustion, timeout, cancellation, or an unexpected error. All
-            # of them must release the subscription and the heartbeat
-            # callbacks, or the callbacks leak on the client. Deregister
-            # before the await: unsubscribing can itself be interrupted by a
-            # (second) cancellation.
-            if not delivering and not self._terminated:
-                self._terminated = True
-                self._deregister_callbacks()
-                await self._subscription.unsubscribe()
+        except BaseException:
+            # Preserve cancellation or the original read failure.
+            with contextlib.suppress(Exception):
+                await self._finish()
+            raise
+
+    async def _finish(self) -> None:
+        if not self._terminated:
+            self._terminated = True
+            self._deregister_callbacks()
+            await self._subscription.unsubscribe()
 
 
 class PullMessageStream(MessageStream):
@@ -301,6 +304,7 @@ class PullMessageStream(MessageStream):
         self._request_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._started = False
+        self._stop_lock = asyncio.Lock()
         self._heartbeat_deadline = time.time() + (heartbeat * 2) if heartbeat is not None else None
         self._missed_heartbeats = 0
 
@@ -340,6 +344,15 @@ class PullMessageStream(MessageStream):
         return self
 
     async def __anext__(self) -> Message:
+        """Cancelling a pending read stops this continuous stream."""
+        try:
+            return await self._next_message()
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await self.stop()
+            raise
+
+    async def _next_message(self) -> Message:
         if self._terminated:
             raise StopAsyncIteration
 
@@ -481,8 +494,9 @@ class PullMessageStream(MessageStream):
         except asyncio.CancelledError:
             pass
         except Exception:
-            # If request loop fails, terminate the stream
-            self._terminated = True
+            # A reader may be blocked in next(), or between reads.
+            with contextlib.suppress(Exception):
+                await self._cleanup()
 
     async def _heartbeat_monitor(self):
         """Background task that monitors for heartbeat timeouts (ADR-37)."""
@@ -504,13 +518,8 @@ class PullMessageStream(MessageStream):
                         # The consumer is unreachable -- it may have been deleted
                         # or lost with the server it lived on. End the stream so
                         # the caller sees it; an ordered consumer takes this as
-                        # its cue to reset and recreate. Unsubscribing wakes a
-                        # pending __anext__, which finishes cleanup; this task
-                        # must not run _cleanup itself because that would cancel
-                        # and await the task it is running on.
-                        self._terminated = True
-                        with contextlib.suppress(Exception):
-                            await self._subscription.unsubscribe()
+                        # its cue to reset and recreate.
+                        await self._cleanup()
                         return
 
                     # First miss: the batch may simply have been lost, so reset
@@ -530,27 +539,27 @@ class PullMessageStream(MessageStream):
         """Stop the message stream and clean up resources."""
         await self._cleanup()
 
-    async def _cleanup(self):
-        """Clean up resources."""
-        self._terminated = True
-        if self._request_task:
-            self._request_task.cancel()
-            try:
-                await self._request_task
-            except asyncio.CancelledError:
-                pass
-            self._request_task = None
+    async def _cleanup(self) -> None:
+        # A cancelled reader and stop() can race. Only one sends UNSUB.
+        async with self._stop_lock:
+            if self._terminated:
+                return
+            self._terminated = True
+            self._deregister_callbacks()
 
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
+            # A background task may itself have initiated shutdown.
+            workers = [
+                task
+                for task in (self._request_task, self._heartbeat_task)
+                if task is not None and task is not asyncio.current_task()
+            ]
+            self._request_task = self._heartbeat_task = None
+            for task in workers:
+                task.cancel()
             try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                pass
-            self._heartbeat_task = None
-
-        self._deregister_callbacks()
-        await self._subscription.unsubscribe()
+                await asyncio.gather(*workers, return_exceptions=True)
+            finally:
+                await self._subscription.unsubscribe()
 
 
 class PullConsumer(Consumer):
@@ -677,6 +686,9 @@ class PullConsumer(Consumer):
         threshold_bytes: int | None = None,
     ) -> MessageStream:
         """Create a continuous message stream for manual iteration.
+
+        Cancelling a pending read stops this stream and releases its inbox.
+        Call stop() explicitly if leaving the loop between reads.
 
         Args:
             max_messages: Maximum number of messages to request per batch

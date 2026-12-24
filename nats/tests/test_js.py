@@ -413,7 +413,7 @@ async def test_fetch_probe_does_not_linger():
     subscription = mock.Mock()
     subscription._pending_queue = asyncio.Queue()
     subscription._pending_size = 0
-    subscription.next_msg = mock.AsyncMock(
+    subscription._next_msg = mock.AsyncMock(
         side_effect=[
             Msg(nc, headers={nats.js.api.Header.STATUS: nats.js.api.StatusCode.NO_MESSAGES}),
             Msg(nc, data=b"one"),
@@ -438,7 +438,7 @@ async def test_fetch_lingering_heartbeat_fits_remaining_deadline(heartbeat):
     subscription = mock.Mock()
     subscription._pending_queue = asyncio.Queue()
     subscription._pending_size = 0
-    subscription.next_msg = mock.AsyncMock(
+    subscription._next_msg = mock.AsyncMock(
         side_effect=[
             Msg(nc, headers={nats.js.api.Header.STATUS: nats.js.api.StatusCode.NO_MESSAGES}),
             Msg(nc, data=b"one"),

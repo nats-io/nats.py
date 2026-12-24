@@ -889,8 +889,5 @@ class PullConsumer(Consumer):
             try:
                 await subscription.unsubscribe()
             except Exception as cleanup_error:
-                # No caller owns this inbox. Do not replay it on reconnect
-                # if the transport also failed while sending UNSUB.
-                subscription._close_local(immediate=True)
                 raise setup_error from cleanup_error
             raise

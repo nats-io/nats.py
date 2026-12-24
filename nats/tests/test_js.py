@@ -4363,6 +4363,10 @@ class KVTest(SingleJetStreamServerTestCase):
         msg = await js.get_msg("KV_TEST", seq=4, next=True, subject="$KV.TEST.C", direct=True)
         assert msg.data == b"33"
 
+        # next by subject without a sequence starts from the beginning
+        msg = await js.get_msg("KV_TEST", next=True, subject="$KV.TEST.C", direct=True)
+        assert msg.data == b"3"
+
         await nc.close()
 
     @async_test

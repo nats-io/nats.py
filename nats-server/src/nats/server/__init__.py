@@ -464,6 +464,7 @@ async def run_cluster(
 
     Raises:
         ServerError: If any server fails to start.
+        asyncio.CancelledError: If cancelled during startup, after stopping the nodes.
         ValueError: If size is less than 1.
     """
     if size < 1:

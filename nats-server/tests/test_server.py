@@ -496,8 +496,12 @@ async def test_run_stops_server_on_startup_timeout(started_processes):
 async def test_run_stops_server_when_cancelled(started_processes):
     """Test that run stops the server process when cancelled during startup."""
     task = asyncio.create_task(run(port=0))
-    while not started_processes:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(5):
+        while not started_processes:
+            if task.done():
+                await task
+                pytest.fail("Startup completed before cancellation")
+            await asyncio.sleep(0)
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -509,8 +513,12 @@ async def test_run_stops_server_when_cancelled(started_processes):
 async def test_run_cluster_stops_servers_when_cancelled(started_processes):
     """Test that run_cluster stops started and starting nodes when cancelled."""
     task = asyncio.create_task(run_cluster(size=3))
-    while len(started_processes) < 2:
-        await asyncio.sleep(0.01)
+    async with asyncio.timeout(5):
+        while len(started_processes) < 2:
+            if task.done():
+                await task
+                pytest.fail("Cluster started before cancellation")
+            await asyncio.sleep(0)
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

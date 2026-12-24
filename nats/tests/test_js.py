@@ -34,6 +34,10 @@ except ImportError:
 
 
 class APIDataClassTest(unittest.TestCase):
+    def test_expected_last_subject_sequence_subject(self):
+        header = nats.js.api.Header.EXPECTED_LAST_SUBJECT_SEQUENCE_SUBJECT
+        assert header.value == "Nats-Expected-Last-Subject-Sequence-Subject"
+
     def test_api_stats_level_present(self):
         """APIStats parses level field from server response."""
         resp = {"total": 5, "errors": 1, "level": 1}

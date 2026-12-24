@@ -5498,6 +5498,26 @@ class ObjectStoreTest(SingleJetStreamServerTestCase):
         await nc.close()
 
     @async_test
+    async def test_object_put_default_chunk_size(self):
+        from nats.js.object_store import OBJ_DEFAULT_CHUNK_SIZE
+
+        nc = await nats.connect()
+        try:
+            store = await nc.jetstream().create_object_store(bucket="OBJS")
+            payload = b"x" * (OBJ_DEFAULT_CHUNK_SIZE + 1)
+            for size in (None, 0):
+                with self.subTest(max_chunk_size=size):
+                    meta = nats.js.api.ObjectMeta(options=nats.js.api.ObjectMetaOptions(max_chunk_size=size))
+                    info = await store.put("file", payload, meta=meta)
+                    assert info.size == len(payload)
+                    assert info.chunks == 2
+                    result = await store.get("file")
+                    assert result.info.options.max_chunk_size == OBJ_DEFAULT_CHUNK_SIZE
+                    assert result.data == payload
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_object_big_files(self):
         errors = []
 

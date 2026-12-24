@@ -16,6 +16,7 @@ from hashlib import sha256
 from unittest import mock
 
 import nats.js.api
+import nats.js.kv
 import pytest
 from nats.aio.client import Client as NATS
 from nats.aio.errors import *
@@ -98,6 +99,15 @@ class APIDataClassTest(unittest.TestCase):
         cfg = nats.js.api.KeyValueConfig(bucket="TEST", limit_marker_ttl=60.0)
         d = cfg.as_dict()
         assert "limit_marker_ttl" not in d
+
+    def test_bucket_config_ttl_round_trip(self):
+        for config_class in (nats.js.api.KeyValueConfig, nats.js.api.ObjectStoreConfig):
+            with self.subTest(config_class=config_class):
+                config = config_class(bucket="TEST", ttl=1.5)
+                data = config.as_dict()
+                assert data["ttl"] == 1500000000
+                restored = config_class.from_response(data)
+                assert restored.ttl == 1.5
 
     def test_key_value_config_metadata(self):
         for metadata in (None, {}, {"owner": "example", "environment": "test"}):
@@ -4354,6 +4364,10 @@ class KVTest(SingleJetStreamServerTestCase):
         msg = await js.get_msg("KV_TEST", seq=4, next=True, subject="$KV.TEST.C", direct=True)
         assert msg.data == b"33"
 
+        # next by subject without a sequence starts from the beginning
+        msg = await js.get_msg("KV_TEST", next=True, subject="$KV.TEST.C", direct=True)
+        assert msg.data == b"3"
+
         await nc.close()
 
     @async_test
@@ -5124,6 +5138,45 @@ class KVTest(SingleJetStreamServerTestCase):
         await nc.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        ({"Nats-Marker-Reason": "MaxAge"}, "PURGE"),
+        ({"Nats-Marker-Reason": "Purge"}, "PURGE"),
+        ({"Nats-Marker-Reason": "Remove"}, "DEL"),
+        ({"KV-Operation": "DEL", "Nats-Marker-Reason": "Purge"}, "DEL"),
+        ({"KV-Operation": "PURGE", "Nats-Marker-Reason": "Remove"}, "PURGE"),
+        (None, None),
+    ],
+)
+async def test_kv_marker_get_and_watch_agree(headers, expected):
+    js = mock.Mock(_prefix=nats.js.api.DEFAULT_PREFIX)
+    msg = mock.Mock(subject="$KV.TEST.key", data=b"value", seq=1, headers=headers, header=headers)
+    msg.metadata.num_pending = 0
+    js.get_msg = mock.AsyncMock(return_value=msg)
+    sub = mock.Mock(delivered=0, unsubscribe=mock.AsyncMock())
+    sub.consumer_info = mock.AsyncMock(return_value=mock.Mock(num_pending=1))
+    js.subscribe = mock.AsyncMock(return_value=sub)
+    kv = nats.js.kv.KeyValue("TEST", "KV_TEST", "$KV.TEST.", js, direct=False)
+
+    if expected is None:
+        assert (await kv.get("key")).value == b"value"
+    else:
+        with pytest.raises(nats.js.errors.KeyNotFoundError) as exc:
+            await kv.get("key")
+        assert exc.value.op == expected
+
+    watcher = await kv.watch("key")
+    try:
+        deliver = js.subscribe.call_args.kwargs["cb"]
+        await deliver(msg)
+        assert (await watcher.updates(timeout=1)).operation == expected
+        assert await watcher.updates(timeout=1) is None
+    finally:
+        await watcher.stop()
+
+
 class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
     @async_test
     async def test_kv_limit_marker_ttl_roundtrip(self):
@@ -5140,6 +5193,37 @@ class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
 
         stream_info = await js.stream_info("KV_TEST_MARKER_ROUNDTRIP")
         assert stream_info.config.subject_delete_marker_ttl == 60.0
+
+        await nc.close()
+
+    @async_long_test
+    async def test_kv_get_and_create_after_expiry(self):
+        """An expired key is not found, and can be created again, while its marker remains."""
+        nc = await nats.connect()
+        server_version = nc.connected_server_version
+        if (server_version.major, server_version.minor) < (2, 11):
+            await nc.close()
+            pytest.skip("limit_marker_ttl requires nats-server v2.11.0 or later")
+
+        js = nc.jetstream()
+        for direct in (False, True):
+            with self.subTest(direct=direct):
+                kv = await js.create_key_value(bucket=f"TEST_EXPIRED_{direct}", limit_marker_ttl=60.0, direct=direct)
+                watcher = await kv.watch("lock")
+                await kv.create("lock", b"first", msg_ttl=1.0)
+
+                marker = None
+                while marker is None or marker.operation != "PURGE":
+                    marker = await watcher.updates(timeout=10)
+                await watcher.stop()
+
+                with pytest.raises(KeyNotFoundError):
+                    await kv.get("lock")
+
+                revision = await kv.create("lock", b"second")
+                assert revision == marker.revision + 1
+                entry = await kv.get("lock")
+                assert entry.value == b"second"
 
         await nc.close()
 

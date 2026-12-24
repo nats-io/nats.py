@@ -13,9 +13,7 @@ from typing import (
     overload,
 )
 
-from ..errors import (
-    JetStreamError,
-)
+from ..errors import JetStreamError
 from .types import (
     AccountInfoResponse,
     ConsumerCreateRequest,

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 
 # JetStream error code constants (matching Go's JSErrCode* constants)
 class ErrorCode:
@@ -131,3 +134,32 @@ class ConsumerInvalidResetError(JetStreamError):
     """
 
     pass
+
+
+_ERROR_TYPES = {
+    ErrorCode.CONSUMER_INVALID_RESET: ConsumerInvalidResetError,
+    ErrorCode.CONSUMER_NOT_FOUND: ConsumerNotFoundError,
+    ErrorCode.JETSTREAM_NOT_ENABLED: JetStreamNotEnabledError,
+    ErrorCode.JETSTREAM_NOT_ENABLED_FOR_ACCOUNT: JetStreamNotEnabledForAccountError,
+    ErrorCode.MAXIMUM_CONSUMERS_LIMIT: MaximumConsumersLimitError,
+    ErrorCode.MESSAGE_NOT_FOUND: MessageNotFoundError,
+    ErrorCode.STREAM_NAME_IN_USE: StreamNameAlreadyInUseError,
+    ErrorCode.STREAM_NOT_FOUND: StreamNotFoundError,
+}
+
+
+@contextmanager
+def _map_errors(*codes: int) -> Iterator[None]:
+    """Translate only the server codes selected by the calling operation."""
+    try:
+        yield
+    except JetStreamError as exc:
+        if exc.error_code is None or exc.error_code not in codes:
+            raise
+        error_type = _ERROR_TYPES[exc.error_code]
+        raise error_type(
+            exc.description if exc.description is not None else str(exc),
+            code=exc.code,
+            error_code=exc.error_code,
+            description=exc.description,
+        ) from exc

@@ -733,11 +733,11 @@ class Client(AbstractAsyncContextManager["Client"]):
                             if logger.isEnabledFor(logging.DEBUG):
                                 logger.debug("<<- MSG %s %s %s %s", subject, sid, reply if reply else "", len(payload))
                             await self._handle_msg(subject, sid, reply, payload)
-                        case ("HMSG", subject, sid, reply, headers, payload, status_code, status_description):
+                        case ("HMSG", subject, sid, reply, headers, payload, code, description, header_size):
                             if logger.isEnabledFor(logging.DEBUG):
                                 logger.debug("<<- HMSG %s %s %s %s %s", subject, sid, reply, len(headers), len(payload))
                             await self._handle_hmsg(
-                                subject, sid, reply, headers, payload, status_code, status_description
+                                subject, sid, reply, headers, payload, code, description, header_size=header_size
                             )
                         case ("PING",):
                             if logger.isEnabledFor(logging.DEBUG):
@@ -913,11 +913,13 @@ class Client(AbstractAsyncContextManager["Client"]):
         self,
         subject: str,
         sid: str,
-        reply: str,
+        reply: str | None,
         headers: dict[str, list[str]],
         payload: bytes,
         status_code: str | None = None,
         status_description: str | None = None,
+        *,
+        header_size: int,
     ) -> None:
         """Handle HMSG from server."""
         self._stats_in_messages += 1
@@ -939,8 +941,9 @@ class Client(AbstractAsyncContextManager["Client"]):
                         subject=subject,
                         data=payload,
                         reply=reply,
-                        headers=Headers(headers) if headers else None,  # type: ignore[arg-type]
+                        headers=Headers(headers) if headers else None,
                         status=status,
+                        header_size=header_size,
                     )
                 )
             return
@@ -956,8 +959,9 @@ class Client(AbstractAsyncContextManager["Client"]):
                 subject=subject,
                 data=payload,
                 reply=reply,
-                headers=Headers(headers) if headers else None,  # type: ignore[arg-type]
+                headers=Headers(headers) if headers else None,
                 status=status,
+                header_size=header_size,
             )
 
             try:

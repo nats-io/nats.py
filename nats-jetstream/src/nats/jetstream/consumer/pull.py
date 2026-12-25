@@ -36,26 +36,35 @@ logger = logging.getLogger(__name__)
 # miss can be a lost batch; a second means nothing is answering.
 _MAX_MISSED_HEARTBEATS = 2
 
+# ADR-37 recommends a large message count when only a byte limit is requested.
+_BYTE_LIMITED_BATCH_SIZE = 1_000_000
+
 
 def _message_size(msg: ClientMessage) -> int:
     """Calculate the size of a message per ADR-37.
 
-    Size = subject + reply + headers + payload
+    Size = subject + reply + headers + payload, in bytes on the wire
     """
-    size = len(msg.subject) + len(msg.data)
+    size = len(msg.subject.encode()) + len(msg.data)
     if msg.reply:
-        size += len(msg.reply)
-    if msg.headers:
-        for key, values in msg.headers.items():
-            size += len(key)
+        size += len(msg.reply.encode())
+    # Parsing discards optional whitespace and can turn an empty header block into None.
+    header_size = getattr(msg, "header_size", None)
+    if header_size is not None:
+        size += header_size
+    elif msg.headers:
+        # Older nats-core releases only expose decoded headers.
+        size += len(b"NATS/1.0\r\n\r\n")
+        for key, values in msg.headers.asdict().items():
             for value in values:
-                size += len(value)
+                size += len(f"{key}: {value}\r\n".encode())
     return size
 
 
 class PullMessageBatch(MessageBatch):
     _subscription: Subscription
     _pending_messages: int
+    _pending_bytes: int | None
     _jetstream: Any
     _terminated: bool
     _error: Exception | None
@@ -72,9 +81,11 @@ class PullMessageBatch(MessageBatch):
         jetstream,
         max_wait: float | None,
         heartbeat: float | None = None,
+        max_bytes: int | None = None,
     ):
         self._subscription = subscription
         self._pending_messages = batch_size
+        self._pending_bytes = max_bytes
         self._jetstream = jetstream
         self._terminated = False
         self._error = None
@@ -209,6 +220,11 @@ class PullMessageBatch(MessageBatch):
                 )
 
                 self._pending_messages -= 1
+                if self._pending_bytes is not None:
+                    self._pending_bytes -= _message_size(raw_msg)
+                    if self._pending_bytes <= 0:
+                        # The server sends no status when messages use up max_bytes exactly.
+                        self._pending_messages = 0
                 return js_msg
         except (StopAsyncIteration, asyncio.TimeoutError):
             if not self._terminated:
@@ -676,8 +692,9 @@ class PullConsumer(Consumer):
         inbox = new_inbox()
         subscription = await jetstream.client.subscribe(inbox)
 
-        # ADR-37: When using max_bytes, set batch to large value (1,000,000) for better throughput
-        batch = max_messages if max_messages is not None else (1_000_000 if max_bytes is not None else 100)
+        batch = max_messages
+        if batch is None:
+            batch = _BYTE_LIMITED_BATCH_SIZE if max_bytes is not None else 100
 
         stream = PullMessageStream(
             consumer=self,
@@ -757,8 +774,7 @@ class PullConsumer(Consumer):
         if (max_messages is None) == (max_bytes is None):
             raise ValueError("Must specify exactly one of max_messages or max_bytes")
 
-        # ADR-37: When using max_bytes, set batch to large value (1,000,000) for better throughput
-        batch_size = max_messages if max_messages is not None else 1_000_000
+        batch_size = max_messages if max_messages is not None else _BYTE_LIMITED_BATCH_SIZE
 
         return await self._fetch(
             batch=batch_size,
@@ -824,8 +840,7 @@ class PullConsumer(Consumer):
         if (max_messages is None) == (max_bytes is None):
             raise ValueError("Must specify exactly one of max_messages or max_bytes")
 
-        # Use max_messages as batch size, or 1 if only max_bytes is specified
-        batch_size = max_messages if max_messages is not None else 1
+        batch_size = max_messages if max_messages is not None else _BYTE_LIMITED_BATCH_SIZE
 
         return await self._fetch(
             batch=batch_size,
@@ -886,5 +901,10 @@ class PullConsumer(Consumer):
         await jetstream.client.publish(subject, payload=payload, reply=inbox)
 
         return PullMessageBatch(
-            subscription=subscription, batch_size=batch, jetstream=jetstream, max_wait=max_wait, heartbeat=heartbeat
+            subscription=subscription,
+            batch_size=batch,
+            jetstream=jetstream,
+            max_wait=max_wait,
+            heartbeat=heartbeat,
+            max_bytes=max_bytes,
         )

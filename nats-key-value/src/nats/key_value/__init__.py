@@ -1030,6 +1030,10 @@ async def delete_key_value(js: JetStream, bucket: str) -> None:
 
 def _kv_config_to_stream_config(config: KeyValueConfig) -> StreamConfig:
     """Convert a KeyValueConfig to a StreamConfig for the backing stream."""
+    if config.history < 1:
+        # The server would treat this as unlimited, which is not a valid bucket.
+        raise KeyValueError("history must be at least 1")
+
     if config.limit_marker_ttl is not None and config.limit_marker_ttl <= timedelta(seconds=1):
         raise KeyValueError("limit_marker_ttl must be longer than 1 second")
 

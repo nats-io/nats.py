@@ -1,9 +1,12 @@
 """Tests for JetStream consumer functionality."""
 
 import asyncio
+from urllib.parse import urlsplit
 
 import pytest
+from nats.client.protocol.command import encode_hpub
 from nats.jetstream import JetStream
+from nats.server import Server
 
 
 @pytest.mark.asyncio
@@ -210,6 +213,37 @@ async def test_consumer_fetch_ends_when_max_bytes_is_used_up(
     else:
         batch = await consumer.fetch(max_bytes=size, max_wait=30)
     messages = await asyncio.wait_for(_collect(batch), timeout=5)
+    assert len(messages) == 2
+    assert batch.error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", [b"NATS/1.0\r\nKey:  value\r\n\r\n", b"NATS/1.0\r\n\r\n"])
+async def test_exact_byte_budget_with_raw_headers(jetstream: JetStream, server: Server, block: bytes):
+    """Both optional whitespace and an empty header block count toward max_bytes."""
+    stream = await jetstream.create_stream(name="EXACT", subjects=["WIRE"])
+
+    # Send the exact bytes without normalizing them through the client header encoder.
+    url = urlsplit(server.client_url)
+    reader, writer = await asyncio.open_connection(url.hostname, url.port)
+    try:
+        assert (await reader.readline()).startswith(b"INFO ")
+        writer.write(b'CONNECT {"verbose":false,"headers":true}\r\n')
+        frame = encode_hpub(b"WIRE", b"data", header_data=block)
+        writer.write(frame * 3 + b"PING\r\n")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), 2) == b"PONG\r\n"
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+    probe = await stream.create_consumer(name="consumer1")
+    initial = await probe.fetch_nowait(max_messages=2)
+    sizes = [len(m.subject.encode()) + len(m.reply.encode()) + len(block) + len(m.data) async for m in initial]
+    assert len(sizes) == 2
+    consumer = await stream.create_consumer(name="consumer2")
+    batch = await consumer.fetch_nowait(max_bytes=sum(sizes))
+    messages = await asyncio.wait_for(_collect(batch), 2)
     assert len(messages) == 2
     assert batch.error is None
 

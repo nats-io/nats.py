@@ -44,8 +44,13 @@ def _message_size(msg: ClientMessage) -> int:
     """
     size = len(msg.subject.encode()) + len(msg.data)
     if msg.reply:
-        size += len(msg.reply)
-    if msg.headers:
+        size += len(msg.reply.encode())
+    # Parsing discards optional whitespace and can turn an empty header block into None.
+    header_size = getattr(msg, "header_size", None)
+    if header_size is not None:
+        size += header_size
+    elif msg.headers:
+        # Older nats-core releases only expose decoded headers.
         size += len(b"NATS/1.0\r\n\r\n")
         for key, values in msg.headers.asdict().items():
             for value in values:

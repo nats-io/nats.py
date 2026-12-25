@@ -1,4 +1,7 @@
 import asyncio
+import json
+import subprocess
+import sys
 
 import pytest
 
@@ -22,6 +25,51 @@ from tests.utils import (
     async_test,
     get_config_file,
 )
+
+
+@pytest.mark.parametrize("credential_kind", ["raw", "str", "path"])
+@pytest.mark.parametrize(
+    "contents",
+    ["", "-----BEGIN USER NKEY SEED-----\nsynthetic-seed\n------END USER NKEY SEED------\n"],
+)
+def test_user_credentials_without_jwt_marker(tmp_path, credential_kind, contents):
+    credentials = tmp_path / "test.creds"
+    credentials.write_bytes(contents.encode())
+
+    # Run in a child process because a regression blocks synchronously at EOF;
+    # an asyncio timeout cannot interrupt the credential callback.
+    script = """
+import sys
+from pathlib import Path
+from nats.aio.client import Client, RawCredentials
+from nats.errors import InvalidUserCredentialsError
+
+kind, contents, filename = sys.argv[1:]
+credentials = {"raw": RawCredentials(contents), "str": filename, "path": Path(filename)}[kind]
+try:
+    Client()._read_creds_user_jwt(credentials)
+except InvalidUserCredentialsError:
+    pass
+else:
+    raise AssertionError("Expected InvalidUserCredentialsError for a missing JWT marker")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, credential_kind, contents, str(credentials)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("credential_kind", ["raw", "str", "path"])
+def test_user_credentials_jwt_marker_after_preamble(tmp_path, credential_kind):
+    contents = "Test credentials\n\n-----BEGIN NATS USER JWT-----\nsynthetic-jwt\n------END NATS USER JWT------\n"
+    filename = tmp_path / "test.creds"
+    filename.write_bytes(contents.encode())
+    credentials = {"raw": RawCredentials(contents), "str": str(filename), "path": filename}[credential_kind]
+
+    assert NATS()._read_creds_user_jwt(credentials) == bytearray(b"synthetic-jwt")
 
 
 class ClientNkeysAuthTest(NkeysServerTestCase):
@@ -51,7 +99,7 @@ class ClientNkeysAuthTest(NkeysServerTestCase):
                 future.set_result(True)
 
             await nc.connect(
-                ["tls://127.0.0.1:4222"],
+                ["nats://127.0.0.1:4222"],
                 error_cb=error_cb,
                 connect_timeout=10,
                 allow_reconnect=False,
@@ -100,7 +148,7 @@ class ClientNkeysAuthTest(NkeysServerTestCase):
             for nkeys_args in args_list:
                 nc = NATS()
                 await nc.connect(
-                    ["tls://127.0.0.1:4222"],
+                    ["nats://127.0.0.1:4222"],
                     connect_timeout=10,
                     allow_reconnect=False,
                     **nkeys_args,
@@ -133,7 +181,7 @@ class ClientJWTAuthTest(TrustedServerTestCase):
             print("Async Error:", e, type(e))
 
         await nc.connect(
-            ["tls://127.0.0.1:4222"],
+            ["nats://127.0.0.1:4222"],
             error_cb=error_cb,
             connect_timeout=5,
             user_credentials=get_config_file("nkeys/foo-user.creds"),
@@ -160,7 +208,7 @@ class ClientJWTAuthTest(TrustedServerTestCase):
             print("Async Error:", e, type(e))
 
         await nc.connect(
-            ["tls://127.0.0.1:4222"],
+            ["nats://127.0.0.1:4222"],
             error_cb=error_cb,
             connect_timeout=5,
             user_credentials=(
@@ -187,7 +235,7 @@ class ClientJWTAuthTest(TrustedServerTestCase):
         with self.assertRaises(InvalidUserCredentialsError):
             nc = NATS()
             await nc.connect(
-                ["tls://127.0.0.1:4222"],
+                ["nats://127.0.0.1:4222"],
                 connect_timeout=5,
                 user_credentials=get_config_file("nkeys/bad-user.creds"),
                 allow_reconnect=False,
@@ -196,11 +244,47 @@ class ClientJWTAuthTest(TrustedServerTestCase):
         with self.assertRaises(nkeys.ErrInvalidSeed):
             nc = NATS()
             await nc.connect(
-                ["tls://127.0.0.1:4222"],
+                ["nats://127.0.0.1:4222"],
                 connect_timeout=5,
                 user_credentials=get_config_file("nkeys/bad-user2.creds"),
                 allow_reconnect=False,
             )
+
+    @async_test
+    async def test_nkeys_jwt_creds_user_connect_with_token(self):
+        """Regression for #739: token must not be dropped when user_credentials is set."""
+        if not nkeys_installed:
+            pytest.skip("nkeys not installed")
+
+        nc = NATS()
+
+        captured = []
+        original_connect_command = nc._connect_command
+
+        def spy():
+            cmd = original_connect_command()
+            captured.append(cmd)
+            return cmd
+
+        nc._connect_command = spy
+
+        try:
+            await nc.connect(
+                ["nats://127.0.0.1:4222"],
+                connect_timeout=5,
+                user_credentials=get_config_file("nkeys/foo-user.creds"),
+                token="my-auth-token",
+                allow_reconnect=False,
+            )
+            self.assertEqual(len(captured), 1)
+            cmd = captured[0]
+            payload = cmd[len(b"CONNECT ") : -len(b"\r\n")]
+            options = json.loads(payload.decode())
+            self.assertEqual(options["auth_token"], "my-auth-token")
+            self.assertIn("sig", options)
+            self.assertIn("jwt", options)
+        finally:
+            await nc.close()
 
     @async_test
     async def test_nkeys_jwt_creds_user_connect_raw_credentials(self):
@@ -231,7 +315,7 @@ SUAMLK2ZNL35WSMW37E7UD4VZ7ELPKW7DHC3BWBSD2GCZ7IUQQXZIORRBU
         )
 
         await nc.connect(
-            ["tls://127.0.0.1:4222"],
+            ["nats://127.0.0.1:4222"],
             error_cb=error_cb,
             connect_timeout=5,
             user_credentials=creds,

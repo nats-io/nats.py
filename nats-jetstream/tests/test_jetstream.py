@@ -7,6 +7,7 @@ import pytest
 from nats.client.errors import NoRespondersError
 from nats.jetstream import (
     ConsumerNotFoundError,
+    ErrorCode,
     JetStream,
     JetStreamError,
     MessageNotFoundError,
@@ -975,3 +976,27 @@ async def test_account_info_jetstream_not_enabled():
             assert exc_info.value.error_code == 10076  # JETSTREAM_NOT_ENABLED
         finally:
             await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        (ErrorCode.STREAM_NOT_FOUND, StreamNotFoundError),
+        (ErrorCode.CONSUMER_NOT_FOUND, JetStreamError),
+        (None, JetStreamError),
+    ],
+)
+async def test_error_mapping_is_scoped_to_the_operation(jetstream, monkeypatch, code, expected):
+    original = JetStreamError("missing", code=404, error_code=code, description="missing")
+    monkeypatch.setattr(jetstream._api, "stream_delete", AsyncMock(side_effect=original))
+
+    with pytest.raises(expected) as caught:
+        await jetstream.delete_stream("absent")
+
+    error = caught.value
+    if expected is JetStreamError:
+        assert error is original
+    else:
+        assert error.__cause__ is original
+        assert (error.code, error.error_code, error.description) == (404, code, "missing")

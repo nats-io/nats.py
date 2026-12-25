@@ -263,6 +263,8 @@ class ObjectStore:
             meta.options = api.ObjectMetaOptions(
                 max_chunk_size=OBJ_DEFAULT_CHUNK_SIZE,
             )
+        elif meta.options.max_chunk_size in (None, 0):
+            meta.options = meta.options.evolve(max_chunk_size=OBJ_DEFAULT_CHUNK_SIZE)
 
         obj = meta.name
         einfo = None

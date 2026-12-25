@@ -511,6 +511,27 @@ async def test_keys_excludes_deleted(jetstream: JetStream):
     assert keys == ["age"]
 
 
+async def test_keys_excludes_expired(jetstream: JetStream):
+    """Keys that expired by TTL are excluded from listing while their marker remains."""
+    kv = await create_key_value(
+        jetstream,
+        KeyValueConfig(bucket="KVS", limit_marker_ttl=timedelta(minutes=1)),
+    )
+    watcher = await kv.watch("temp")
+
+    await kv.put("name", b"derek")
+    await kv.create("temp", b"value", ttl=timedelta(seconds=1))
+
+    async with asyncio.timeout(10):
+        async for entry in watcher:
+            if entry.operation == KeyValueOp.PURGE:
+                break
+    await watcher.stop()
+
+    keys = [key async for key in await kv.keys()]
+    assert keys == ["name"]
+
+
 async def test_watch_default(jetstream: JetStream):
     """Default watcher receives live updates, at_eod() signals init complete."""
     kv = await create_key_value(jetstream, KeyValueConfig(bucket="WATCH"))

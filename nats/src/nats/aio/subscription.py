@@ -259,17 +259,16 @@ class Subscription:
                 # Wait until no more messages are left,
                 # then cancel the subscription task.
                 await self._pending_queue.join()
+        finally:
+            self._closed = True
 
-            # stop waiting for messages
+            # stop waiting for messages, also when the drain was cancelled
+            # or failed, since a closed subscription cannot be unsubscribed.
             self._stop_processing()
 
             # Subscription is done and won't be receiving further
             # messages so can throw it away now.
             self._conn._remove_sub(self._id)
-        except asyncio.CancelledError:
-            raise
-        finally:
-            self._closed = True
 
     async def unsubscribe(self, limit: int = 0):
         """

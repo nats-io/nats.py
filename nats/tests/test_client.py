@@ -3765,6 +3765,39 @@ class ClientDrainTest(SingleServerTestCase):
         await nc.close()
 
     @async_test
+    async def test_cancelled_drain_stops_subscription(self):
+        nc = NATS()
+        await nc.connect()
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handler(msg):
+            started.set()
+            await release.wait()
+
+        sub = await nc.subscribe("foo", cb=handler)
+        await nc.publish("foo", b"hi")
+        await nc.flush()
+        await asyncio.wait_for(started.wait(), 1)
+
+        # The handler is blocked, so drain waits for it until it is cancelled.
+        drain_task = asyncio.create_task(sub.drain())
+        await asyncio.sleep(0.1)
+        self.assertFalse(drain_task.done())
+        drain_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await drain_task
+
+        # The subscription must not keep processing messages after a
+        # cancelled drain, since it can no longer be unsubscribed.
+        await asyncio.wait([sub._wait_for_msgs_task], timeout=1)
+        self.assertTrue(sub._wait_for_msgs_task.done())
+        self.assertNotIn(sub._id, nc._subs)
+
+        await nc.close()
+
+    @async_test
     async def test_drain_connection(self):
         drain_done = asyncio.Future()
 

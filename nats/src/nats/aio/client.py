@@ -2526,8 +2526,8 @@ class Client:
 
                 b = await self._transport.read(DEFAULT_BUFFER_SIZE)
                 await self._ps.parse(b)
-            except errors.ProtocolError:
-                await self._process_op_err(errors.ProtocolError())
+            except errors.ProtocolError as exc:
+                await self._process_op_err(exc)
                 break
             except OSError as e:
                 await self._process_op_err(e)

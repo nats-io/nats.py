@@ -373,6 +373,10 @@ class _SubscriptionMessageIterator:
             msg = get_task.result()
             self._sub._pending_size -= len(msg.data)
 
+            # The server may be waiting for a flow control reply.
+            if sub._jsi:
+                await sub._jsi.send_flow_control_response()
+
             # Unblock the iterator in case it has already received enough messages.
             if sub._max_msgs > 0 and sub._received >= sub._max_msgs:
                 self._cancel()

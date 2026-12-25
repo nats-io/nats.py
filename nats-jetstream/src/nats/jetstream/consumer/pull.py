@@ -10,6 +10,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     AsyncIterator,
+    Callable,
     Self,
     overload,
 )
@@ -25,7 +26,7 @@ from nats.jetstream.message import Message
 from nats.jetstream.util import new_inbox
 
 if TYPE_CHECKING:
-    from nats.client import Subscription
+    from nats.client import Client, Subscription
     from nats.client.message import Message as ClientMessage
     from nats.jetstream.stream import Stream
 
@@ -53,7 +54,48 @@ def _message_size(msg: ClientMessage) -> int:
     return size
 
 
-class PullMessageBatch(MessageBatch):
+class _HeartbeatCallbacks:
+    """Pairs the disconnect/reconnect callbacks a stream registers with their
+    removal, so a finished stream leaves nothing behind on the client.
+
+    The callbacks are bound methods, which compare equal for the same instance
+    and function, so the client can find them again by value.
+    """
+
+    _callback_client: Client | None = None
+    _heartbeat_on_disconnect: Callable[[], None] | None = None
+    _heartbeat_on_reconnect: Callable[[], None] | None = None
+
+    def _register_heartbeat_callbacks(
+        self, client: Client, on_disconnect: Callable[[], None], on_reconnect: Callable[[], None]
+    ) -> None:
+        self._callback_client = client
+        self._heartbeat_on_disconnect = on_disconnect
+        self._heartbeat_on_reconnect = on_reconnect
+        client.add_disconnected_callback(on_disconnect)
+        client.add_reconnected_callback(on_reconnect)
+
+    def _unregister_heartbeat_callbacks(self) -> None:
+        client = self._callback_client
+        on_disconnect = self._heartbeat_on_disconnect
+        on_reconnect = self._heartbeat_on_reconnect
+        if client is None or on_disconnect is None or on_reconnect is None:
+            return
+        self._callback_client = None
+        self._heartbeat_on_disconnect = None
+        self._heartbeat_on_reconnect = None
+        for remove, callback in (
+            (client.remove_disconnected_callback, on_disconnect),
+            (client.remove_reconnected_callback, on_reconnect),
+        ):
+            try:
+                remove(callback)
+            except ValueError:
+                # Another teardown path got there first; nothing left to do.
+                pass
+
+
+class PullMessageBatch(_HeartbeatCallbacks, MessageBatch):
     _subscription: Subscription
     _pending_messages: int
     _jetstream: Any
@@ -87,9 +129,9 @@ class PullMessageBatch(MessageBatch):
 
         # Register disconnect/reconnect callbacks for heartbeat timer (ADR-37)
         if heartbeat is not None:
-            client = jetstream._client
-            client.add_disconnected_callback(self._pause_heartbeat_timer)
-            client.add_reconnected_callback(self._resume_heartbeat_timer)
+            self._register_heartbeat_callbacks(
+                jetstream._client, self._pause_heartbeat_timer, self._resume_heartbeat_timer
+            )
 
     def _pause_heartbeat_timer(self) -> None:
         """Pause the heartbeat timer on disconnect (ADR-37)."""
@@ -116,6 +158,7 @@ class PullMessageBatch(MessageBatch):
             if not self._terminated:
                 await self._subscription.unsubscribe()
                 self._terminated = True
+            self._unregister_heartbeat_callbacks()
             raise StopAsyncIteration
 
         try:
@@ -214,10 +257,11 @@ class PullMessageBatch(MessageBatch):
             if not self._terminated:
                 await self._subscription.unsubscribe()
                 self._terminated = True
+            self._unregister_heartbeat_callbacks()
             raise StopAsyncIteration
 
 
-class PullMessageStream(MessageStream):
+class PullMessageStream(_HeartbeatCallbacks, MessageStream):
     """Continuous message stream for pull consumers, similar to Rust's Stream."""
 
     _consumer: PullConsumer
@@ -286,9 +330,9 @@ class PullMessageStream(MessageStream):
 
         # Register disconnect/reconnect callbacks for heartbeat timer (ADR-37)
         if heartbeat is not None:
-            client = consumer._stream._jetstream._client
-            client.add_disconnected_callback(self._pause_heartbeat_timer)
-            client.add_reconnected_callback(self._resume_heartbeat_timer)
+            self._register_heartbeat_callbacks(
+                consumer._stream._jetstream._client, self._pause_heartbeat_timer, self._resume_heartbeat_timer
+            )
 
     def _pause_heartbeat_timer(self) -> None:
         """Pause the heartbeat timer on disconnect (ADR-37)."""
@@ -522,6 +566,7 @@ class PullMessageStream(MessageStream):
             self._heartbeat_task = None
 
         await self._subscription.unsubscribe()
+        self._unregister_heartbeat_callbacks()
 
 
 class PullConsumer(Consumer):

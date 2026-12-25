@@ -1247,3 +1247,54 @@ async def test_consumer_reset_below_start_seq_rejected(jetstream: JetStream):
 
     with pytest.raises(ConsumerInvalidResetError):
         await stream.reset_consumer("pinned", seq=1)
+
+
+@pytest.mark.asyncio
+async def test_fetch_with_heartbeat_leaves_no_callbacks_behind(jetstream: JetStream):
+    """A finished batch takes its disconnect/reconnect callbacks with it.
+
+    Each batch with an idle heartbeat registers two callbacks on the client and
+    used to keep them for the life of the connection, so a consumer that fetched
+    in a loop grew the client's callback lists without bound.
+    """
+    stream = await jetstream.create_stream(name="test_batch_callbacks", subjects=["CALLBACKS.*"])
+    await jetstream.publish("CALLBACKS.1", b"one")
+    consumer = await stream.create_consumer(
+        name="callback_consumer", durable_name="callback_consumer", filter_subject="CALLBACKS.*", deliver_policy="all"
+    )
+
+    client = jetstream.client
+    disconnected_before = len(client._disconnected_callbacks)
+    reconnected_before = len(client._reconnected_callbacks)
+
+    batch = await consumer.fetch(max_messages=1, max_wait=1.0, heartbeat=0.2)
+    received = [msg async for msg in batch]
+    assert len(received) == 1
+
+    assert len(client._disconnected_callbacks) == disconnected_before
+    assert len(client._reconnected_callbacks) == reconnected_before
+
+
+@pytest.mark.asyncio
+async def test_stopped_stream_with_heartbeat_leaves_no_callbacks_behind(jetstream: JetStream):
+    """A stopped message stream removes the callbacks it registered on the client."""
+    stream = await jetstream.create_stream(name="test_stream_callbacks", subjects=["SCALLBACKS.*"])
+    consumer = await stream.create_consumer(
+        name="stream_callback_consumer",
+        durable_name="stream_callback_consumer",
+        filter_subject="SCALLBACKS.*",
+        deliver_policy="all",
+    )
+
+    client = jetstream.client
+    disconnected_before = len(client._disconnected_callbacks)
+    reconnected_before = len(client._reconnected_callbacks)
+
+    messages = await consumer.messages(heartbeat=0.2, max_wait=5.0)
+    assert len(client._disconnected_callbacks) == disconnected_before + 1
+    assert len(client._reconnected_callbacks) == reconnected_before + 1
+
+    await messages.stop()
+
+    assert len(client._disconnected_callbacks) == disconnected_before
+    assert len(client._reconnected_callbacks) == reconnected_before

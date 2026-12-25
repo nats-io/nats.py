@@ -370,6 +370,14 @@ async def _wait_for_server_ready(
     return await asyncio.wait_for(wait_ready(), timeout=timeout)
 
 
+async def _kill_process(process: asyncio.subprocess.Process) -> None:
+    """Kill a server process that never became ready, and wait for it to exit."""
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+
+
 async def run(
     *,
     host: str | None = None,
@@ -397,7 +405,8 @@ async def run(
         A Server instance representing the running server.
 
     Raises:
-        ServerError: If the server fails to start or become ready within the timeout.
+        ServerError: If the server fails to start.
+        asyncio.TimeoutError: If the server doesn't become ready within the timeout.
     """
     process = await _create_server_process(
         host=host,
@@ -409,13 +418,17 @@ async def run(
         name=server_name,
     )
 
-    (
-        assigned_host,
-        assigned_port,
-        websocket_scheme,
-        websocket_host,
-        websocket_port,
-    ) = await _wait_for_server_ready(process, timeout=timeout)
+    try:
+        (
+            assigned_host,
+            assigned_port,
+            websocket_scheme,
+            websocket_host,
+            websocket_port,
+        ) = await _wait_for_server_ready(process, timeout=timeout)
+    except BaseException:
+        await _kill_process(process)
+        raise
 
     return Server(
         process,
@@ -451,6 +464,7 @@ async def run_cluster(
 
     Raises:
         ServerError: If any server fails to start.
+        asyncio.CancelledError: If cancelled during startup, after stopping the nodes.
         ValueError: If size is less than 1.
     """
     if size < 1:
@@ -497,11 +511,13 @@ async def run_cluster(
             )
             servers.append(server)
 
-    except Exception as e:
+    except BaseException as e:
         for server in servers:
             with contextlib.suppress(Exception):
                 await server.shutdown()
-        raise ServerError(f"Failed to start cluster: {e}") from e
+        if isinstance(e, Exception):
+            raise ServerError(f"Failed to start cluster: {e}") from e
+        raise
 
     return ServerCluster(servers)
 
@@ -547,12 +563,16 @@ async def _run_cluster_node(
         config_path=config_path if config_path else None,
     )
 
-    (
-        assigned_host,
-        assigned_port,
-        _ws_scheme,
-        _ws_host,
-        _ws_port,
-    ) = await _wait_for_server_ready(process, timeout=10.0)
+    try:
+        (
+            assigned_host,
+            assigned_port,
+            _ws_scheme,
+            _ws_host,
+            _ws_port,
+        ) = await _wait_for_server_ready(process, timeout=10.0)
+    except BaseException:
+        await _kill_process(process)
+        raise
 
     return Server(process, assigned_host, assigned_port)

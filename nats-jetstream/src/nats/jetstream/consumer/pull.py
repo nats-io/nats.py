@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 # miss can be a lost batch; a second means nothing is answering.
 _MAX_MISSED_HEARTBEATS = 2
 
+# ADR-37 recommends a large message count when only a byte limit is requested.
+_BYTE_LIMITED_BATCH_SIZE = 1_000_000
+
 
 def _message_size(msg: ClientMessage) -> int:
     """Calculate the size of a message per ADR-37.
@@ -689,8 +692,9 @@ class PullConsumer(Consumer):
         inbox = new_inbox()
         subscription = await jetstream.client.subscribe(inbox)
 
-        # ADR-37: When using max_bytes, set batch to large value (1,000,000) for better throughput
-        batch = max_messages if max_messages is not None else (1_000_000 if max_bytes is not None else 100)
+        batch = max_messages
+        if batch is None:
+            batch = _BYTE_LIMITED_BATCH_SIZE if max_bytes is not None else 100
 
         stream = PullMessageStream(
             consumer=self,
@@ -770,8 +774,7 @@ class PullConsumer(Consumer):
         if (max_messages is None) == (max_bytes is None):
             raise ValueError("Must specify exactly one of max_messages or max_bytes")
 
-        # ADR-37: When using max_bytes, set batch to large value (1,000,000) for better throughput
-        batch_size = max_messages if max_messages is not None else 1_000_000
+        batch_size = max_messages if max_messages is not None else _BYTE_LIMITED_BATCH_SIZE
 
         return await self._fetch(
             batch=batch_size,
@@ -837,8 +840,7 @@ class PullConsumer(Consumer):
         if (max_messages is None) == (max_bytes is None):
             raise ValueError("Must specify exactly one of max_messages or max_bytes")
 
-        # ADR-37: When using max_bytes, set batch to large value (1,000,000) for better throughput
-        batch_size = max_messages if max_messages is not None else 1_000_000
+        batch_size = max_messages if max_messages is not None else _BYTE_LIMITED_BATCH_SIZE
 
         return await self._fetch(
             batch=batch_size,

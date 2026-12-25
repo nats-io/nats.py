@@ -1732,8 +1732,8 @@ class JetStreamContext(JetStreamManager):
         """
         if config is None:
             config = api.ObjectStoreConfig(bucket=bucket)
-        else:
-            config.bucket = bucket
+        elif bucket is not None:
+            config = config.evolve(bucket=bucket)
         config = config.evolve(**params)
 
         if VALID_BUCKET_RE.match(config.bucket) is None:

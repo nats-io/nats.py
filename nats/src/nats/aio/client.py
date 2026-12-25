@@ -1042,16 +1042,41 @@ class Client:
         if self.is_draining_pubs:
             raise errors.ConnectionDrainingError
 
+        # The server counts the headers towards its max payload as well.
+        hdr = self._encode_headers(headers) if headers is not None else None
         payload_size = len(payload)
+        msg_size = payload_size + (len(hdr) if hdr is not None else 0)
         if not self.is_connected:
-            if self._max_pending_size <= 0 or payload_size + self._pending_data_size > self._max_pending_size:
+            if self._max_pending_size <= 0 or msg_size + self._pending_data_size > self._max_pending_size:
                 # Cannot publish during a reconnection when the buffering is disabled,
                 # or if pending buffer is already full.
                 raise errors.OutboundBufferLimitError
 
-        if payload_size > self._max_payload:
+        if msg_size > self._max_payload:
             raise errors.MaxPayloadError
-        await self._send_publish(subject, reply, payload, payload_size, headers)
+        await self._send_publish(subject, reply, payload, payload_size, hdr)
+
+    def _encode_headers(self, headers: Dict[str, Any]) -> bytearray:
+        """
+        Encodes headers into the header block of an HPUB command.
+        """
+        hdr = bytearray()
+        hdr.extend(NATS_HDR_LINE)
+        hdr.extend(_CRLF_)
+        for k, v in headers.items():
+            key = k.strip()
+            if not key:
+                # Skip empty keys
+                continue
+            if not _HEADER_KEY_RE.fullmatch(key):
+                raise errors.BadHeaderError(key)
+            hdr.extend(key.encode())
+            hdr.extend(b": ")
+            value = v.strip().translate(_HEADER_VALUE_NEWLINES)
+            hdr.extend(value.encode())
+            hdr.extend(_CRLF_)
+        hdr.extend(_CRLF_)
+        return hdr
 
     async def _send_publish(
         self,
@@ -1059,7 +1084,7 @@ class Client:
         reply: str,
         payload: bytes,
         payload_size: int,
-        headers: Optional[Dict[str, Any]],
+        hdr: Optional[bytearray],
     ) -> None:
         """
         Sends PUB command to the NATS server.
@@ -1069,25 +1094,9 @@ class Client:
             raise errors.BadSubjectError
 
         pub_cmd = None
-        if headers is None:
+        if hdr is None:
             pub_cmd = prot_command.pub_cmd(subject, reply, payload)
         else:
-            hdr = bytearray()
-            hdr.extend(NATS_HDR_LINE)
-            hdr.extend(_CRLF_)
-            for k, v in headers.items():
-                key = k.strip()
-                if not key:
-                    # Skip empty keys
-                    continue
-                if not _HEADER_KEY_RE.fullmatch(key):
-                    raise errors.BadHeaderError(key)
-                hdr.extend(key.encode())
-                hdr.extend(b": ")
-                value = v.strip().translate(_HEADER_VALUE_NEWLINES)
-                hdr.extend(value.encode())
-                hdr.extend(_CRLF_)
-            hdr.extend(_CRLF_)
             pub_cmd = prot_command.hpub_cmd(subject, reply, hdr, payload)
 
         self.stats["out_msgs"] += 1

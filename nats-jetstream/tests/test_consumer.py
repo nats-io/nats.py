@@ -1247,3 +1247,29 @@ async def test_consumer_reset_below_start_seq_rejected(jetstream: JetStream):
 
     with pytest.raises(ConsumerInvalidResetError):
         await stream.reset_consumer("pinned", seq=1)
+
+
+def test_consumer_sourcing_in_strict_mode():
+    from nats.jetstream.consumer import ConsumerConfig
+
+    assert ConsumerConfig.from_response({"sourcing": True}, strict=True).sourcing is True
+
+
+def test_consumer_info_without_config():
+    from nats.jetstream.consumer import ConsumerConfig, ConsumerInfo
+
+    consumer = ConsumerInfo.from_response(
+        {
+            "stream_name": "S",
+            "name": "C",
+            "created": "2026-01-01T00:00:00Z",
+            "delivered": {"consumer_seq": 0, "stream_seq": 0},
+            "ack_floor": {"consumer_seq": 0, "stream_seq": 0},
+            "num_ack_pending": 0,
+            "num_redelivered": 0,
+            "num_waiting": 0,
+            "num_pending": 0,
+        },
+        strict=True,
+    )
+    assert consumer.config == ConsumerConfig()

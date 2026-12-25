@@ -1015,3 +1015,45 @@ def test_cluster_info_leader_since_absent():
 
     info = ClusterInfo.from_response({"name": "C1", "leader": "s1"}, strict=True)
     assert info.leader_since is None
+
+
+def test_cluster_assignment_in_strict_mode():
+    from nats.jetstream.stream import ClusterInfo
+
+    info = ClusterInfo.from_response(
+        {
+            "desired": {"created": "2026-01-01T00:00:00Z"},
+            "system_account": False,
+            "traffic_account": "A",
+            "replicas": [{"name": "S", "active": 1, "current": True, "peer": "id", "pending": False}],
+        },
+        strict=True,
+    )
+    assert info.replicas is not None
+    assert info.replicas[0].peer == "id"
+    assert info.replicas[0].pending is False
+    assert info.system_account is False
+    assert info.traffic_account == "A"
+    assert info.desired == {"created": "2026-01-01T00:00:00Z"}
+
+
+def test_cluster_rejects_unknown_fields_in_strict_mode():
+    import json
+
+    from nats.jetstream.stream import ClusterInfo
+
+    with pytest.raises(ValueError, match="unconsumed"):
+        ClusterInfo.from_response(json.loads('{"unknown": true}'), strict=True)
+
+
+def test_stream_source_sequence_in_strict_mode():
+    from nats.jetstream.stream import StreamSourceInfo
+
+    source = StreamSourceInfo.from_response({"name": "S", "lag": 0, "active": 1, "seq": 5}, strict=True)
+    assert source.seq == 5
+
+
+def test_stream_request_omits_template_owner():
+    from nats.jetstream.stream import StreamConfig
+
+    assert "template_owner" not in StreamConfig(name="S", template_owner="T").to_request()

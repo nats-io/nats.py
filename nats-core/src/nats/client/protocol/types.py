@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import NotRequired, Required, TypedDict
+
+# ADR-4 allows printable ASCII except colon in both directions.
+HEADER_NAME_RE = re.compile(r"[!-9;-~]+")
 
 
 class ConnectInfo(TypedDict):

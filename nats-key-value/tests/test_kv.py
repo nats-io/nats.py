@@ -970,6 +970,42 @@ async def test_purge_deletes(jetstream: JetStream):
     assert info.state.messages == 0
 
 
+async def test_purge_deletes_keeps_recreated_key(jetstream: JetStream):
+    """A key written again after an old delete keeps its value."""
+    kv = await create_key_value(jetstream, KeyValueConfig(bucket="KVS", history=5))
+
+    await kv.put("name", b"old")
+    await kv.delete("name")
+    await kv.put("name", b"new")
+    await kv.put("gone", b"value")
+    await kv.delete("gone")
+
+    await kv.purge_deletes(older_than=timedelta(seconds=-1))
+
+    entry = await kv.get("name")
+    assert entry.value == b"new"
+    assert [entry.revision async for entry in await kv.history("name")] == [1, 2, 3]
+    assert [entry async for entry in await kv.history("gone")] == []
+
+
+async def test_purge_deletes_keeps_recent_markers(jetstream: JetStream):
+    """Markers newer than the threshold stay, and only the revisions before them are removed."""
+    kv = await create_key_value(jetstream, KeyValueConfig(bucket="KVS", history=5))
+
+    await kv.delete("first")
+    await kv.put("gone", b"value")
+    await kv.delete("gone")
+    await kv.put("live", b"v1")
+    await kv.delete("live")
+    await kv.put("live", b"v2")
+
+    await kv.purge_deletes()
+
+    assert [entry.revision async for entry in await kv.history("first")] == [1]
+    assert [entry.revision async for entry in await kv.history("gone")] == [3]
+    assert [entry.revision async for entry in await kv.history("live")] == [4, 5, 6]
+
+
 async def test_status_bytes(jetstream: JetStream):
     """Status reports correct byte count."""
     kv = await create_key_value(jetstream, KeyValueConfig(bucket="TEST"))

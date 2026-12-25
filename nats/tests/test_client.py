@@ -222,6 +222,37 @@ class ClientReconnectPermissionErrorTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(nc.stats["reconnects"], 0)
 
 
+class ClientPingBufferTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ping_is_buffered_while_connecting(self):
+        nc = NATS()
+        nc._status = NATS.CONNECTING
+        nc._flush_queue = asyncio.Queue()
+        nc._transport = mock.Mock()
+
+        await nc._send_ping()
+
+        # Nothing may reach the wire ahead of CONNECT.
+        nc._transport.write.assert_not_called()
+        nc._transport.writelines.assert_not_called()
+        self.assertEqual(nc._pending, [b"PING\r\n"])
+        self.assertEqual(len(nc._pongs), 1)
+
+    async def test_ping_is_queued_behind_pending_commands(self):
+        nc = NATS()
+        nc._status = NATS.CONNECTED
+        nc._flush_queue = asyncio.Queue()
+        nc._transport = mock.Mock()
+        nc._flusher_task = asyncio.get_running_loop().create_future()
+        try:
+            await nc._send_command(b"PUB foo 1\r\nx\r\n")
+            await nc._send_ping()
+
+            nc._transport.write.assert_not_called()
+            self.assertEqual(nc._pending, [b"PUB foo 1\r\nx\r\n", b"PING\r\n"])
+        finally:
+            nc._flusher_task.cancel()
+
+
 class ClientUtilsTest(unittest.TestCase):
     def signed_client(self, jwt_auth=True):
         nc = NATS()

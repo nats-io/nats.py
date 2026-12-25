@@ -1679,3 +1679,29 @@ async def test_unsubscribe_after_reconnect_counts_dropped_messages():
             await new_server.shutdown()
     finally:
         await client.close()
+
+
+def test_enqueue_does_not_invoke_callbacks_when_queue_is_full():
+    """Callbacks must not run for messages dropped due to max_pending_messages."""
+    from unittest.mock import MagicMock
+
+    from nats.client.message import Message
+    from nats.client.subscription import Subscription
+
+    received = []
+    subscription = Subscription(
+        client=MagicMock(),
+        subject="test.full",
+        queue="",
+        sid="1",
+        max_pending_messages=1,
+    )
+    subscription.add_callback(received.append)
+
+    subscription._enqueue(Message(subject="test.full", data=b"first"))
+    with pytest.raises(asyncio.QueueFull):
+        subscription._enqueue(Message(subject="test.full", data=b"second"))
+
+    assert [message.data for message in received] == [b"first"]
+    assert subscription.pending == (1, 5)
+    assert subscription.delivered == 1

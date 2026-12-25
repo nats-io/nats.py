@@ -599,7 +599,7 @@ class KeyValue:
             deliver_policy="last_per_subject",
         )
         consumer = await self._js.ordered_consumer(self._stream_name, config)
-        info = await consumer.get_info()
+        info = consumer.info
 
         delete_markers: list[KeyValueEntry] = []
         if info.num_pending > 0:
@@ -749,7 +749,7 @@ class KeyValue:
         )
 
         consumer = await self._js.ordered_consumer(self._stream_name, config)
-        info = await consumer.get_info()
+        info = consumer.info
         messages = await consumer.messages()
         pending = 0 if updates_only else info.num_pending
 
@@ -808,7 +808,7 @@ class KeyValue:
             headers_only=True,
         )
         consumer = await self._js.ordered_consumer(self._stream_name, config)
-        info = await consumer.get_info()
+        info = consumer.info
         done = info.num_pending == 0
 
         if done:
@@ -839,7 +839,7 @@ class KeyValue:
             deliver_policy="all",
         )
         consumer = await self._js.ordered_consumer(self._stream_name, config)
-        info = await consumer.get_info()
+        info = consumer.info
         done = info.num_pending == 0
 
         if done:

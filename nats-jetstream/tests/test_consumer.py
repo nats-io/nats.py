@@ -3,7 +3,7 @@
 import asyncio
 
 import pytest
-from nats.jetstream import JetStream
+from nats.jetstream import ConsumerNotFoundError, JetStream
 
 
 @pytest.mark.asyncio
@@ -1247,3 +1247,34 @@ async def test_consumer_reset_below_start_seq_rejected(jetstream: JetStream):
 
     with pytest.raises(ConsumerInvalidResetError):
         await stream.reset_consumer("pinned", seq=1)
+
+
+@pytest.mark.asyncio
+async def test_consumer_get_info_refreshes_from_server(jetstream: JetStream):
+    """Test that get_info returns the current state and updates the cached info."""
+    stream = await jetstream.create_stream(name="test_get_info", subjects=["INFO.*"])
+    consumer = await stream.create_consumer(name="info_consumer", durable_name="info_consumer", ack_policy="explicit")
+    for i in range(3):
+        await jetstream.publish(f"INFO.{i}", b"data")
+
+    assert consumer.info.num_pending == 0
+    assert (await consumer.get_info()).num_pending == 3
+    assert consumer.info.num_pending == 3
+
+    async for _ in await consumer.fetch(max_messages=2, max_wait=1.0):
+        pass
+
+    info = await consumer.get_info()
+    assert info.num_pending == 1
+    assert info.num_ack_pending == 2
+
+
+@pytest.mark.asyncio
+async def test_consumer_get_info_after_delete(jetstream: JetStream):
+    """Test that get_info reports a consumer that no longer exists."""
+    stream = await jetstream.create_stream(name="test_get_info_deleted", subjects=["GONE.*"])
+    consumer = await stream.create_consumer(name="gone_consumer", durable_name="gone_consumer")
+    await stream.delete_consumer("gone_consumer")
+
+    with pytest.raises(ConsumerNotFoundError):
+        await consumer.get_info()

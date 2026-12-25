@@ -288,15 +288,16 @@ class Subscription(AsyncIterable[Message], AbstractAsyncContextManager["Subscrip
     async def unsubscribe(self) -> None:
         """Unsubscribe from this subscription.
 
-        This sends an UNSUB command to the server and marks the subscription as closed,
-        preventing further messages from being added to the queue.
+        The subscription closes locally even if sending UNSUB fails or is
+        cancelled. The caller still receives the original error.
         """
-        if not self._closed:
-            await self._client._unsubscribe(self._sid)
-            self._pending_queue.shutdown(immediate=True)
-            self._pending_messages = 0
-            self._pending_bytes = 0
-            self._closed = True
+        if self._closed:
+            return
+        try:
+            await self._client._unsubscribe(self._sid, keep=True)
+        finally:
+            # A failed send must not cause this subscription to be replayed.
+            self._close_local(immediate=True)
 
     async def unsubscribe_after(self, max_messages: int) -> None:
         """Schedule the subscription to auto-unsubscribe after ``max_messages`` deliveries.

@@ -524,6 +524,7 @@ class Client(AbstractAsyncContextManager["Client"]):
     # Tasks
     _read_task: asyncio.Task[None]
     _write_task: asyncio.Task[None]
+    _ping_task: asyncio.Task[None]
 
     def __init__(
         self,
@@ -682,6 +683,7 @@ class Client(AbstractAsyncContextManager["Client"]):
         self._stats_reconnects = 0
         self._read_task = asyncio.create_task(self._read_loop())
         self._write_task = asyncio.create_task(self._write_loop())
+        self._ping_task = asyncio.create_task(self._ping_loop())
 
     @property
     def server_info(self) -> ServerInfo | None:
@@ -802,8 +804,25 @@ class Client(AbstractAsyncContextManager["Client"]):
         await self._connection.write(encode_ping())
         return True
 
+    async def _ping_loop(self) -> None:
+        """Send a keepalive PING every ping interval, whether or not the client is publishing."""
+        try:
+            while self._status == ClientStatus.CONNECTED:
+                try:
+                    await asyncio.sleep(self._ping_interval)
+                    if self._status != ClientStatus.CONNECTED:
+                        return
+                    if not await self._queue_ping():
+                        return
+                except Exception:
+                    logger.exception("Error in ping loop")
+                    if self._status != ClientStatus.CONNECTED:
+                        return
+        except asyncio.CancelledError:
+            return
+
     async def _write_loop(self) -> None:
-        """Background task that handles periodic flushes and PINGs."""
+        """Background task that flushes pending publishes."""
         try:
             while self._status == ClientStatus.CONNECTED:
                 try:
@@ -821,19 +840,9 @@ class Client(AbstractAsyncContextManager["Client"]):
                             self._last_flush = current_time
 
                     except TimeoutError:
-                        current_time = asyncio.get_running_loop().time()
-
-                        if current_time - self._last_ping_sent >= self._ping_interval:
-                            if self._pings_outstanding >= self._max_outstanding_pings:
-                                logger.error("Max outstanding PINGs reached")
-                                await self._force_disconnect()
-                                break
-
-                            if self._pending_messages:
-                                await self._force_flush()
-                                self._last_flush = current_time
-
-                            await self._queue_ping()
+                        if self._pending_messages:
+                            await self._force_flush()
+                            self._last_flush = asyncio.get_running_loop().time()
 
                 except Exception:
                     logger.exception("Error in write loop")
@@ -1119,14 +1128,14 @@ class Client(AbstractAsyncContextManager["Client"]):
             self._reconnect_task = task
 
         # The recovery task stops the old I/O loops. They must not await it.
-        if asyncio.current_task() not in (self._read_task, self._write_task):
+        if asyncio.current_task() not in (self._read_task, self._write_task, self._ping_task):
             await asyncio.shield(task)
 
     async def _reconnect_cycle(self) -> None:
         """Own teardown, recovery, and terminal cleanup for one disconnect."""
         try:
             await close_quietly(self._connection)
-            tasks = [task for task in (self._read_task, self._write_task) if not task.done()]
+            tasks = [task for task in (self._read_task, self._write_task, self._ping_task) if not task.done()]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -1349,7 +1358,7 @@ class Client(AbstractAsyncContextManager["Client"]):
 
             if not self._allow_reconnect:
                 return False
-            # No awaits between committing the connection and starting both I/O tasks.
+            # No awaits between committing the connection and starting the I/O tasks.
             self._connection = connection
             self._server_info = new_server_info
             self._connection_credentials = (token, user, password)
@@ -1363,6 +1372,7 @@ class Client(AbstractAsyncContextManager["Client"]):
             self._status = ClientStatus.CONNECTED
             self._read_task = asyncio.create_task(self._read_loop())
             self._write_task = asyncio.create_task(self._write_loop())
+            self._ping_task = asyncio.create_task(self._ping_loop())
             committed = True
             self._websocket_scheme = (
                 ("wss" if tls_established else "ws") if parsed_url.scheme in ("ws", "wss") else None
@@ -1792,7 +1802,7 @@ class Client(AbstractAsyncContextManager["Client"]):
         current = asyncio.current_task()
         tasks = [
             task
-            for task in (self._reconnect_task, self._read_task, self._write_task)
+            for task in (self._reconnect_task, self._read_task, self._write_task, self._ping_task)
             if task is not None and task is not current and not task.done()
         ]
         for task in tasks:

@@ -166,6 +166,59 @@ async def test_consumer_fetch_with_max_bytes(jetstream: JetStream):
 
 
 @pytest.mark.asyncio
+async def test_consumer_fetch_nowait_with_max_bytes(jetstream: JetStream):
+    """fetch_nowait(max_bytes=...) returns every available message that fits."""
+    stream = await jetstream.create_stream(name="test_nowait_max_bytes", subjects=["NOWAITBYTES"])
+    for _ in range(5):
+        await jetstream.publish("NOWAITBYTES", b"a" * 1000)
+    consumer = await stream.create_consumer(name="nowait_max_bytes_consumer")
+
+    # Each message counts as its payload plus its subject and reply subject.
+    batch = await consumer.fetch_nowait(max_bytes=2500)
+    assert len([msg async for msg in batch]) == 2
+
+    batch = await consumer.fetch_nowait(max_bytes=1_000_000)
+    assert len([msg async for msg in batch]) == 3
+    assert batch.error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "encoded_headers"),
+    [
+        (None, b""),
+        ({"Key": "value"}, b"NATS/1.0\r\nKey: value\r\n\r\n"),
+        ({"Key": ["one", "two"]}, b"NATS/1.0\r\nKey: one\r\nKey: two\r\n\r\n"),
+    ],
+)
+@pytest.mark.parametrize("nowait", [True, False])
+async def test_consumer_fetch_ends_when_max_bytes_is_used_up(
+    jetstream: JetStream, nowait: bool, headers, encoded_headers: bytes
+):
+    """The batch ends on its own when the messages add up to exactly max_bytes."""
+    stream = await jetstream.create_stream(name="test_exact_bytes", subjects=["EXACT"])
+    for _ in range(3):
+        await jetstream.publish("EXACT", b"data", headers=headers)
+    # Same name length and sequence digits, so messages have the same size for both consumers.
+    probe = await stream.create_consumer(name="consumer1")
+    batch = await probe.fetch_nowait(max_messages=2)
+    size = sum([len(msg.subject) + len(msg.reply) + len(encoded_headers) + len(msg.data) async for msg in batch])
+
+    consumer = await stream.create_consumer(name="consumer2")
+    if nowait:
+        batch = await consumer.fetch_nowait(max_bytes=size)
+    else:
+        batch = await consumer.fetch(max_bytes=size, max_wait=30)
+    messages = await asyncio.wait_for(_collect(batch), timeout=5)
+    assert len(messages) == 2
+    assert batch.error is None
+
+
+async def _collect(batch):
+    return [msg async for msg in batch]
+
+
+@pytest.mark.asyncio
 async def test_consumer_delete_during_fetch(jetstream: JetStream):
     """Test deleting a consumer while a fetch is in progress."""
     # Create a stream

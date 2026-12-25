@@ -622,11 +622,13 @@ class KeyValue:
 
             # If no delivered and/or pending messages, then signal
             # that this is the start.
-            # The consumer subscription will start receiving messages
-            # so need to check those that have already made it.
+            # Check both server-side delivered count and client-side received count
+            # so in-flight messages already pushed by the server (num_pending == 0
+            # with delivered.consumer_seq > 0) do not trigger a premature None.
+            server_delivered = cinfo.delivered.consumer_seq if cinfo.delivered else 0
             received = watcher._sub.delivered
             init_setup.set_result(True)
-            if cinfo.num_pending == 0 and received == 0:
+            if cinfo.num_pending == 0 and server_delivered == 0 and received == 0:
                 await watcher._updates.put(None)
                 watcher._init_done = True
         except Exception as err:

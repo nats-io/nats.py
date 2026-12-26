@@ -27,6 +27,7 @@ from tests.utils import (
     TLSServerHandshakeFirstTestCase,
     TLSServerTestCase,
     async_test,
+    start_natsd,
 )
 
 
@@ -1504,6 +1505,76 @@ class ClientTest(SingleServerTestCase):
         self.assertEqual(2, nc.stats["in_bytes"])
         self.assertEqual(4, nc.stats["out_msgs"])
         self.assertEqual(4, nc.stats["out_bytes"])
+
+    @async_test
+    async def test_unsubscribe_while_reconnecting(self):
+        nc = NATS()
+        reconnected = asyncio.Event()
+
+        async def reconnected_cb():
+            reconnected.set()
+
+        async def error_cb(e):
+            pass
+
+        await nc.connect(
+            reconnected_cb=reconnected_cb, error_cb=error_cb, reconnect_time_wait=0.1, max_reconnect_attempts=-1
+        )
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self.server_pool[0].stop)
+        while not nc.is_reconnecting:
+            await asyncio.sleep(0.01)
+
+        sub = await nc.subscribe("foo", "workers")
+        await sub.unsubscribe()
+
+        await loop.run_in_executor(None, start_natsd, self.server_pool[0])
+        await asyncio.wait_for(reconnected.wait(), 5)
+        await nc.flush()
+
+        # The server would still deliver to the subscription if it had been left behind.
+        with self.assertRaises(nats.errors.NoRespondersError):
+            await nc.request("foo", b"", timeout=1)
+
+        await nc.close()
+
+    @async_test
+    async def test_auto_unsubscribe_while_reconnecting(self):
+        nc = NATS()
+        reconnected = asyncio.Event()
+
+        async def reconnected_cb():
+            reconnected.set()
+
+        async def error_cb(e):
+            pass
+
+        await nc.connect(
+            reconnected_cb=reconnected_cb, error_cb=error_cb, reconnect_time_wait=0.1, max_reconnect_attempts=-1
+        )
+        sub = await nc.subscribe("foo")
+        await nc.publish("foo", b"1")
+        await sub.next_msg(timeout=1)
+
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self.server_pool[0].stop)
+        while not nc.is_reconnecting:
+            await asyncio.sleep(0.01)
+
+        await sub.unsubscribe(limit=3)
+
+        await loop.run_in_executor(None, start_natsd, self.server_pool[0])
+        await asyncio.wait_for(reconnected.wait(), 5)
+
+        # One message was received before, so the server has to stop after two more.
+        for data in (b"2", b"3"):
+            await nc.publish("foo", data)
+            msg = await sub.next_msg(timeout=1)
+            self.assertEqual(data, msg.data)
+        with self.assertRaises(nats.errors.NoRespondersError):
+            await nc.request("foo", b"", timeout=1)
+
+        await nc.close()
 
     @async_test
     async def test_old_style_request(self):

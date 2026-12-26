@@ -1793,6 +1793,9 @@ class Client:
                         )
                     except Exception as e:
                         await self._run_error_callback(e)
+                        # Without a wait this loop never yields to the event loop
+                        # for as long as the handler keeps raising.
+                        await asyncio.sleep(self.options["reconnect_time_wait"])
                         continue
 
                     if selected is not None:
@@ -1867,14 +1870,16 @@ class Client:
                 break
             except PermissionError:
                 raise
-            except (OSError, errors.Error, asyncio.TimeoutError) as e:
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                # Not only connection errors: the token, user, password and
+                # credentials callbacks run on every attempt and can raise anything.
                 self._err = e
                 await self._run_error_callback(e)
                 self._status = Client.RECONNECTING
                 self._current_server.last_attempt = time.monotonic()
                 self._current_server.reconnects += 1
-            except asyncio.CancelledError:
-                break
 
         if self._reconnection_task_future is not None and not self._reconnection_task_future.cancelled():
             self._reconnection_task_future.set_result(True)

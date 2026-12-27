@@ -64,6 +64,7 @@ MAX_CONTROL_LINE_SIZE = 4096
 # Protocol Errors
 STALE_CONNECTION = "stale connection"
 AUTHORIZATION_VIOLATION = "authorization violation"
+AUTHENTICATION_EXPIRED = "authentication expired"
 PERMISSIONS_ERR = "permissions violation"
 
 
@@ -87,6 +88,8 @@ class Parser:
         Parses the wire protocol from NATS for the client
         and dispatches the subscription callbacks.
         """
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise ProtocolError(f"nats: parser expected bytes, got {type(data).__name__}")
         self.buf.extend(data)
         while self.buf:
             if self.state == AWAITING_CONTROL_LINE:

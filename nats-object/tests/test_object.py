@@ -19,6 +19,7 @@ from nats.object import (
     ObjectInfo,
     ObjectMeta,
     ObjectMetaOptions,
+    ObjectMetaUpdate,
     ObjectNotFoundError,
     ObjectStoreConfig,
     ObjectStoreError,
@@ -345,3 +346,14 @@ async def test_list_objects_multiple_batches(jetstream: JetStream) -> None:
         await store.put(str(i), b"x")
     await store.delete("8")
     assert [item.name async for item in store.list_objects()] == [str(i) for i in range(35) if i != 8]
+
+
+async def test_update_fields_and_collect_list(jetstream: JetStream) -> None:
+    store = await create_object_store(jetstream, bucket="files")
+    await store.put(ObjectMeta("file", description="initial", metadata={"team": "dev"}), b"file")
+    await store.update_meta("file", ObjectMetaUpdate("latest", description="current"))
+    [info] = await store.list()
+    assert info.name == "latest"
+    assert info.description == "current"
+    assert info.metadata == {"team": "dev"}
+    assert {info.name for info in await store.list(include_deleted=True)} == {"file", "latest"}

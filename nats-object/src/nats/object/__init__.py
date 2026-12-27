@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import builtins
 import hashlib
 import json
 import logging
@@ -20,6 +21,9 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from os import PathLike
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal, Self
 
 from nats.client.errors import MaxPayloadError, NoRespondersError
@@ -29,7 +33,7 @@ from nats.jetstream import (
     StreamConfig,
     StreamInfo,
 )
-from nats.jetstream.consumer import ConsumerConfig
+from nats.jetstream.consumer import Consumer, ConsumerConfig, MessageStream
 from nats.jetstream.errors import (
     JetStreamError,
     MessageNotFoundError,
@@ -88,7 +92,7 @@ def _encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii")
 
 
-def _validate_meta(meta: ObjectMeta) -> None:
+def _validate_meta(meta: ObjectMetaUpdate) -> None:
     _validate_object_name(meta.name)
     if meta.description is not None and not isinstance(meta.description, str):
         raise TypeError("description must be a string")
@@ -117,12 +121,18 @@ class ObjectMetaOptions:
 
 
 @dataclass(slots=True)
-class ObjectMeta:
-    """User-facing object metadata accepted by put() and update_meta()."""
+class ObjectMetaUpdate:
+    """Fields that update_meta() may change. None preserves existing optional fields."""
 
     name: str
     description: str | None = None
     headers: dict[str, list[str]] | None = None
+
+
+@dataclass(slots=True)
+class ObjectMeta(ObjectMetaUpdate):
+    """Metadata for put(), including options fixed for the lifetime of this version."""
+
     metadata: dict[str, str] | None = None
     options: ObjectMetaOptions = field(default_factory=ObjectMetaOptions)
 
@@ -181,6 +191,142 @@ class ObjectStoreStatus:
     stream_info: StreamInfo
 
 
+def _store_status(bucket: str, info: StreamInfo) -> ObjectStoreStatus:
+    return ObjectStoreStatus(
+        bucket=bucket,
+        description=info.config.description or "",
+        metadata=info.config.metadata or {},
+        ttl=info.config.max_age,
+        storage=info.config.storage or "file",
+        replicas=info.config.num_replicas or 1,
+        sealed=bool(info.config.sealed),
+        size=info.state.bytes,
+        backing_store="JetStream",
+        compressed=info.config.compression == "s2",
+        stream_info=info,
+    )
+
+
+class ObjectWatcher(AsyncIterator[ObjectInfo]):
+    """A single ordered feed of initial metadata and subsequent changes.
+
+    Use as an async context manager. Iterate the watcher for both phases,
+    or consume them separately with values() and updates().
+    """
+
+    def __init__(
+        self,
+        stream: Stream,
+        consumer: Consumer,
+        messages: MessageStream,
+        *,
+        initial_sequence: int,
+        ignore_deletes: bool,
+    ) -> None:
+        self._stream = stream
+        self._consumer = consumer
+        self._messages = messages
+        # Start pulling now so rapid successive rollups can be delivered even
+        # before the caller starts iterating.
+        self._first: asyncio.Future[Message | None] | None = asyncio.ensure_future(anext(messages, None))
+        self._initial_sequence = initial_sequence
+        self._ignore_deletes = ignore_deletes
+        self._delivered = 0
+        self._buffered: ObjectInfo | None = None
+        self._stopped = False
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.stop()
+
+    def at_eod(self) -> bool:
+        """Whether the initial metadata has been consumed, including filtered deletes."""
+        return self._initial_sequence == 0
+
+    async def values(self) -> AsyncIterator[ObjectInfo]:
+        """Yield the remaining initial values, then finish without waiting for changes."""
+        while not self.at_eod():
+            info = await self._receive()
+            if info is not None:
+                yield info
+
+    async def updates(self) -> AsyncIterator[ObjectInfo]:
+        """Skip any remaining initial values and yield live updates."""
+        while not self.at_eod():
+            await self._receive()
+        async for info in self:
+            yield info
+
+    async def __anext__(self) -> ObjectInfo:
+        while not self._stopped:
+            if self._buffered is not None:
+                info, self._buffered = self._buffered, None
+                return info
+            info = await self._receive()
+            if info is not None:
+                return info
+        raise StopAsyncIteration
+
+    async def _receive(self) -> ObjectInfo | None:
+        try:
+            async with asyncio.timeout(5 if self._initial_sequence else None):
+                if self._first is not None:
+                    first, self._first = self._first, None
+                    msg = await first
+                else:
+                    msg = await anext(self._messages, None)
+            if self._stopped:
+                return None
+            if msg is None:
+                raise ObjectStoreError("object watcher lost its consumer")
+            metadata = msg.metadata
+            self._delivered += 1
+            if metadata.sequence.consumer != self._delivered:
+                raise ObjectStoreError("gap in object watch delivery")
+            info = _decode_info(msg.data, metadata.timestamp)
+            boundary = self._initial_sequence
+            if boundary and (metadata.sequence.stream >= boundary or metadata.num_pending == 0):
+                self._initial_sequence = 0
+            if self._ignore_deletes and info.deleted:
+                return None
+            if boundary and metadata.sequence.stream > boundary:
+                # Rollup replaced the last initial value before it was delivered.
+                # Save the first live change for updates(), even if values() is draining.
+                self._buffered = info
+                return None
+            return info
+        except (Exception, asyncio.CancelledError):
+            await self.stop()
+            raise
+
+    async def stop(self) -> None:
+        """End pending reads and release the subscription and server consumer."""
+        if self._stopped:
+            return
+        self._stopped = True
+        self._initial_sequence = 0
+        self._buffered = None
+        try:
+            await self._messages.stop()
+            if self._first is not None:
+                await asyncio.gather(self._first, return_exceptions=True)
+                self._first = None
+        finally:
+            await _delete_consumer(self._stream, self._consumer)
+
+    async def aclose(self) -> None:
+        await self.stop()
+
+
+async def _delete_consumer(stream: Stream, consumer: Consumer) -> None:
+    try:
+        await stream.delete_consumer(consumer.name)
+    except JetStreamError:
+        logger.debug("Could not remove temporary consumer %s", consumer.name, exc_info=True)
+
+
 class ObjectResult(AsyncIterable[bytes]):
     """Streaming result of a :meth:`ObjectStore.get`.
 
@@ -233,6 +379,12 @@ class ObjectStore:
     def _meta_subject(self, name: str) -> str:
         return f"{self._meta_prefix}.{_encode(name.encode())}"
 
+    def _publish_subject(self, subject: str) -> str:
+        # ADR-19 prefixes external publishes. Stream filters and lookups
+        # always refer to the subjects as stored in the target account.
+        prefix = self._js.api_prefix
+        return subject if prefix == "$JS.API" else f"{prefix}.{subject}"
+
     async def put(self, meta: ObjectMeta | str, data: bytes | AsyncIterable[bytes] | None = None) -> ObjectInfo:
         """Store bytes or an asynchronous stream of byte strings under a name."""
         if isinstance(meta, str):
@@ -269,7 +421,7 @@ class ObjectStore:
     async def _write(self, info: ObjectInfo, chunks: AsyncGenerator[bytes, None], revision: int) -> int:
         """Stage chunks under a fresh ID and commit them by rolling up the metadata."""
         digest = hashlib.sha256()
-        subject = self._chunk_subject(info.nuid)
+        subject = self._publish_subject(self._chunk_subject(info.nuid))
         try:
             async with aclosing(chunks):
                 async for chunk in chunks:
@@ -298,6 +450,54 @@ class ObjectStore:
             await self._stream.purge(filter=self._chunk_subject(nuid))
         except Exception:
             logger.warning("Failed to purge superseded chunks for %s in %s", nuid, self._bucket, exc_info=True)
+
+    async def get_bytes(self, name: str) -> bytes:
+        """Read and verify the entire object in memory."""
+        async with await self.get(name) as result:
+            return await result.read()
+
+    async def get_string(self, name: str, *, encoding: str = "utf-8") -> str:
+        """Read and decode a text object."""
+        return (await self.get_bytes(name)).decode(encoding)
+
+    async def put_string(self, name: str, data: str, *, encoding: str = "utf-8") -> ObjectInfo:
+        """Encode and store text."""
+        return await self.put(name, data.encode(encoding))
+
+    async def put_file(self, path: str | PathLike[str], *, name: str | None = None) -> ObjectInfo:
+        """Stream a file into the bucket, using its basename unless a name is supplied."""
+        path = Path(path)
+        source = await asyncio.to_thread(lambda: path.open("rb"))
+
+        async def chunks() -> AsyncIterator[bytes]:
+            while chunk := await asyncio.to_thread(source.read, DEFAULT_CHUNK_SIZE):
+                yield chunk
+
+        try:
+            return await self.put(path.name if name is None else name, chunks())
+        finally:
+            await asyncio.to_thread(source.close)
+
+    async def get_file(self, name: str, path: str | PathLike[str]) -> None:
+        """Stream an object to disk, replacing the destination only after verification."""
+        target = Path(path)
+        async with await self.get(name) as result:
+            # Cancellation cannot interrupt a worker thread. Keep the handle for cleanup
+            # even if the caller cancels while the temporary file is being created.
+            opening = asyncio.create_task(asyncio.to_thread(NamedTemporaryFile, dir=target.parent, delete=False))
+            try:
+                temporary = await asyncio.shield(opening)
+                async for chunk in result:
+                    await asyncio.to_thread(temporary.write, chunk)
+                await asyncio.to_thread(temporary.close)
+                await asyncio.to_thread(Path(temporary.name).replace, target)
+            except BaseException:
+                temporary = await opening
+                try:
+                    await asyncio.to_thread(temporary.close)
+                finally:
+                    await asyncio.to_thread(Path(temporary.name).unlink, missing_ok=True)
+                raise
 
     async def get(self, name: str) -> ObjectResult:
         """Retrieve an object, following named links across buckets."""
@@ -332,7 +532,7 @@ class ObjectStore:
             verify()
             return
 
-        async with aclosing(self._snapshot(self._chunk_subject(info.nuid), chunks=info.chunks)) as messages:
+        async with aclosing(self._chunk_messages(info)) as messages:
             received = 0
             async for msg in messages:
                 size += len(msg.data)
@@ -342,12 +542,11 @@ class ObjectStore:
                     verify()
                 yield msg.data
 
-    async def _snapshot(self, subject: str, *, chunks: int | None = None) -> AsyncGenerator[Message, None]:
-        """Stream the initial backlog through one ephemeral consumer with bounded prefetch."""
+    async def _chunk_messages(self, info: ObjectInfo) -> AsyncGenerator[Message, None]:
+        """Stream chunks through one ephemeral consumer with bounded prefetch."""
         config = ConsumerConfig(
             name=_new_nuid(),
-            filter_subject=subject,
-            deliver_policy="last_per_subject" if chunks is None else "all",
+            filter_subject=self._chunk_subject(info.nuid),
             ack_policy="none",
             inactive_threshold=timedelta(minutes=5),
             mem_storage=True,
@@ -356,10 +555,8 @@ class ObjectStore:
         consumer = await self._stream.create_consumer(config)
         try:
             pending = consumer.info.num_pending
-            if chunks is not None and chunks != pending:
-                raise ObjectStoreError(f"expected {chunks} chunks, found {pending}")
-            if not pending:
-                return
+            if info.chunks != pending:
+                raise ObjectStoreError(f"expected {info.chunks} chunks, found {pending}")
             messages = await consumer.messages(max_messages=min(pending, 16))
             try:
                 for sequence in range(1, pending + 1):
@@ -371,15 +568,12 @@ class ObjectStore:
             finally:
                 await messages.stop()
         finally:
-            try:
-                await self._stream.delete_consumer(consumer.name)
-            except JetStreamError:
-                logger.debug("Could not remove temporary consumer %s", consumer.name, exc_info=True)
+            await _delete_consumer(self._stream, consumer)
 
-    async def get_info(self, name: str) -> ObjectInfo:
-        """Return the current object or link metadata, excluding deleted entries."""
+    async def get_info(self, name: str, *, include_deleted: bool = False) -> ObjectInfo:
+        """Return object or link metadata, optionally including tombstones."""
         info, _ = await self._lookup(name)
-        if info is None or info.deleted:
+        if info is None or (info.deleted and not include_deleted):
             raise ObjectNotFoundError(name)
         return info
 
@@ -395,7 +589,7 @@ class ObjectStore:
             raise ObjectStoreError("object metadata does not match its subject")
         return info, msg.sequence
 
-    async def update_meta(self, name: str, meta: ObjectMeta) -> ObjectInfo:
+    async def update_meta(self, name: str, meta: ObjectMetaUpdate) -> ObjectInfo:
         """Change a name, description or headers, preserving metadata and options (ADR-20).
 
         Renames use atomic metadata updates when enabled on the stream.
@@ -456,7 +650,7 @@ class ObjectStore:
         # A writer reusing the old name may purge the tombstone's ID.
         tombstone = _tombstone(info, nuid=_new_nuid())
         response = await self._js.client.request(
-            self._meta_subject(info.name),
+            self._publish_subject(self._meta_subject(info.name)),
             _encode_info_payload(tombstone),
             headers={**_meta_headers(revision), NATS_BATCH_ID: batch, NATS_BATCH_SEQUENCE: "1"},
             timeout=5.0,
@@ -471,7 +665,7 @@ class ObjectStore:
             )
         try:
             ack = await self._js.publish(
-                self._meta_subject(updated.name),
+                self._publish_subject(self._meta_subject(updated.name)),
                 _encode_info_payload(updated),
                 headers={
                     **_meta_headers(destination),
@@ -513,27 +707,63 @@ class ObjectStore:
     async def status(self) -> ObjectStoreStatus:
         """Return :class:`ObjectStoreStatus` describing the backing stream."""
         info = await self._stream.get_info()
-        return ObjectStoreStatus(
-            bucket=self._bucket,
-            description=info.config.description or "",
-            metadata=info.config.metadata or {},
-            ttl=info.config.max_age,
-            storage=info.config.storage or "file",
-            replicas=info.config.num_replicas or 1,
-            sealed=bool(info.config.sealed),
-            size=info.state.bytes,
-            backing_store="JetStream",
-            compressed=info.config.compression == "s2",
-            stream_info=info,
+        return _store_status(self._bucket, info)
+
+    async def watch(
+        self,
+        *,
+        include_history: bool = False,
+        ignore_deletes: bool = False,
+        updates_only: bool = False,
+    ) -> ObjectWatcher:
+        """Watch object metadata, including links and deletions.
+
+        By default the watcher yields the latest value for each name, then live
+        changes. History includes only retained revisions. Normal writes roll up
+        older metadata. Use updates_only to start with new changes instead.
+        """
+        if updates_only and include_history:
+            raise ValueError("include_history and updates_only are mutually exclusive")
+
+        subject = f"{self._meta_prefix}.>"
+        boundary = 0
+        if not updates_only:
+            try:
+                boundary = (await self._stream.get_last_message_for_subject(subject)).sequence
+            except MessageNotFoundError:
+                pass
+        config = ConsumerConfig(
+            name=_new_nuid(),
+            filter_subject=subject,
+            deliver_policy="new" if updates_only else "all" if include_history else "last_per_subject",
+            ack_policy="none",
+            inactive_threshold=timedelta(minutes=5),
+            mem_storage=True,
+            num_replicas=1,
+        )
+        consumer = await self._stream.create_consumer(config)
+        try:
+            messages = await consumer.messages(max_messages=32)
+        except (Exception, asyncio.CancelledError):
+            await _delete_consumer(self._stream, consumer)
+            raise
+        return ObjectWatcher(
+            self._stream,
+            consumer,
+            messages,
+            initial_sequence=boundary if consumer.info.num_pending else 0,
+            ignore_deletes=ignore_deletes,
         )
 
     async def list_objects(self, *, include_deleted: bool = False) -> AsyncIterator[ObjectInfo]:
-        """Yield each live object's :class:`ObjectInfo`. Set ``include_deleted=True`` to also yield tombstones."""
-        async with aclosing(self._snapshot(f"{self._meta_prefix}.>")) as messages:
-            async for msg in messages:
-                obj = _decode_info(msg.data, msg.metadata.timestamp)
-                if include_deleted or not obj.deleted:
-                    yield obj
+        """Yield the current objects, optionally including tombstones."""
+        async with await self.watch(ignore_deletes=not include_deleted) as watcher:
+            async for info in watcher.values():
+                yield info
+
+    async def list(self, *, include_deleted: bool = False) -> builtins.list[ObjectInfo]:
+        """Collect the current objects into a list. Use list_objects() to stream them."""
+        return [info async for info in self.list_objects(include_deleted=include_deleted)]
 
     async def add_link(self, name: str, target: ObjectInfo) -> ObjectInfo:
         """Create an object that links to another object."""
@@ -576,7 +806,9 @@ class ObjectStore:
     async def _publish_meta(self, info: ObjectInfo, revision: int) -> int:
         try:
             ack = await self._js.publish(
-                self._meta_subject(info.name), _encode_info_payload(info), headers=_meta_headers(revision)
+                self._publish_subject(self._meta_subject(info.name)),
+                _encode_info_payload(info),
+                headers=_meta_headers(revision),
             )
         except JetStreamError as exc:
             if exc.error_code in _WRONG_SEQUENCE:
@@ -691,24 +923,41 @@ def _decode_info(payload: bytes, modified: datetime) -> ObjectInfo:
     )
 
 
-def _config_to_stream_config(config: ObjectStoreConfig) -> StreamConfig:
-    compression = "s2" if config.compression else None
-    return StreamConfig(
-        name=f"OBJ_{config.bucket}",
+def _config_to_stream_config(config: ObjectStoreConfig, current: StreamConfig | None = None) -> StreamConfig:
+    # Preserve stream settings outside ObjectStoreConfig, including atomic support on existing buckets.
+    if current is None:
+        current = StreamConfig(
+            name=f"OBJ_{config.bucket}",
+            subjects=[f"$O.{config.bucket}.C.>", f"$O.{config.bucket}.M.>"],
+            discard="new",
+            allow_rollup_hdrs=True,
+            allow_direct=True,
+            allow_atomic=True,
+        )
+    window = current.duplicate_window
+    if config.ttl and window and window > config.ttl:
+        window = config.ttl
+    return replace(
+        current,
         description=config.description,
-        subjects=[f"$O.{config.bucket}.C.>", f"$O.{config.bucket}.M.>"],
         max_age=config.ttl,
+        duplicate_window=window,
         max_bytes=config.max_bytes,
-        storage=config.storage or "file",
+        storage=config.storage or current.storage,
         num_replicas=config.replicas,
         placement=config.placement,
-        discard="new",
-        allow_rollup_hdrs=True,
-        allow_direct=True,
-        allow_atomic=True,
-        compression=compression,
+        compression="s2" if config.compression else None,
         metadata=config.metadata,
     )
+
+
+def _store_config(config: ObjectStoreConfig | None, kwargs: dict[str, object]) -> ObjectStoreConfig:
+    if config is None:
+        config = ObjectStoreConfig(**kwargs)  # type: ignore[arg-type]
+    elif kwargs:
+        raise TypeError("pass either ObjectStoreConfig or keyword arguments")
+    _validate_bucket(config.bucket)
+    return config
 
 
 async def create_object_store(
@@ -718,12 +967,7 @@ async def create_object_store(
     **kwargs: object,
 ) -> ObjectStore:
     """Create a new Object Store bucket and return an :class:`ObjectStore` bound to it."""
-    if config is None:
-        config = ObjectStoreConfig(**kwargs)  # type: ignore[arg-type]
-    elif kwargs:
-        raise TypeError("pass either ObjectStoreConfig or keyword arguments")
-    _validate_bucket(config.bucket)
-
+    config = _store_config(config, kwargs)
     stream_config = _config_to_stream_config(config)
     try:
         stream = await js.create_stream(stream_config)
@@ -731,6 +975,37 @@ async def create_object_store(
         raise BucketExistsError(config.bucket) from e
 
     return ObjectStore(config.bucket, stream, js)
+
+
+async def update_object_store(
+    js: JetStream,
+    config: ObjectStoreConfig | None = None,
+    /,
+    **kwargs: object,
+) -> ObjectStore:
+    """Replace an existing bucket's configuration, retaining its storage type when omitted."""
+    config = _store_config(config, kwargs)
+    name = f"OBJ_{config.bucket}"
+    try:
+        current = await js.get_stream_info(name)
+        stream_config = _config_to_stream_config(config, current.config)
+        updated = await js.update_stream(**stream_config.to_request())
+    except StreamNotFoundError as e:
+        raise BucketNotFoundError(config.bucket) from e
+    return ObjectStore(config.bucket, Stream(js, name, updated), js)
+
+
+async def create_or_update_object_store(
+    js: JetStream,
+    config: ObjectStoreConfig | None = None,
+    /,
+    **kwargs: object,
+) -> ObjectStore:
+    """Update the bucket's configuration or create it if it does not exist."""
+    try:
+        return await update_object_store(js, config, **kwargs)
+    except BucketNotFoundError:
+        return await create_object_store(js, config, **kwargs)
 
 
 async def object_store(js: JetStream, bucket: str) -> ObjectStore:
@@ -759,20 +1034,33 @@ async def object_store_names(js: JetStream) -> AsyncIterator[str]:
             yield stream_name[4:]
 
 
+async def object_stores(js: JetStream) -> AsyncIterator[ObjectStoreStatus]:
+    """Yield the status of each Object Store bucket."""
+    async for info in js.list_streams(subject="$O.*.M.>"):
+        name = info.config.name
+        if name and name.startswith("OBJ_"):
+            yield _store_status(name[4:], info)
+
+
 __all__ = [
     "DEFAULT_CHUNK_SIZE",
     "ObjectLink",
     "ObjectMeta",
+    "ObjectMetaUpdate",
     "ObjectMetaOptions",
     "ObjectInfo",
     "ObjectResult",
+    "ObjectWatcher",
     "ObjectStore",
     "ObjectStoreConfig",
     "ObjectStoreStatus",
     "create_object_store",
+    "update_object_store",
+    "create_or_update_object_store",
     "object_store",
     "delete_object_store",
     "object_store_names",
+    "object_stores",
     "ObjectStoreError",
     "InvalidBucketNameError",
     "InvalidObjectNameError",

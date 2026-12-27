@@ -7,6 +7,7 @@ members = [
     "nats-core",
     "nats-jetstream",
     "nats-key-value",
+    "nats-object",
     "nats-py",
     "nats-server",
     "nats-service",
@@ -560,6 +561,39 @@ requires-dist = [{ name = "nats-jetstream", editable = "nats-jetstream" }]
 dev = [
     { name = "nats-server", editable = "nats-server" },
     { name = "nkeys", specifier = ">=0.1.0" },
+    { name = "pytest", specifier = ">=9.0.3" },
+    { name = "pytest-asyncio", specifier = ">=0.21.0" },
+    { name = "pytest-cov", specifier = ">=7.0.0" },
+    { name = "pytest-xdist", specifier = ">=3.0.0" },
+]
+
+[[package]]
+name = "nats-object"
+version = "0.1.0"
+source = { editable = "nats-object" }
+dependencies = [
+    { name = "nats-core" },
+    { name = "nats-jetstream" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "nats-server" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "pytest-cov" },
+    { name = "pytest-xdist" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "nats-core", editable = "nats-core" },
+    { name = "nats-jetstream", editable = "nats-jetstream" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "nats-server", editable = "nats-server" },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-asyncio", specifier = ">=0.21.0" },
     { name = "pytest-cov", specifier = ">=7.0.0" },

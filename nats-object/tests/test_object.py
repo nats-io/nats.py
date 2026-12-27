@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 
 import pytest
 from nats.jetstream import JetStream
+from nats.jetstream.errors import JetStreamError
 from nats.object import (
     DEFAULT_CHUNK_SIZE,
     BucketExistsError,
@@ -137,6 +139,7 @@ async def test_put_replaces_existing_chunks(jetstream: JetStream) -> None:
 
     result = await store.get("file")
     assert await result.read() == b"replacement"
+    assert (await store.status()).stream_info.state.messages == 2
 
 
 async def test_get_with_missing_chunk_raises(jetstream: JetStream) -> None:
@@ -242,6 +245,8 @@ async def test_seal_blocks_further_writes(jetstream: JetStream) -> None:
 
     status = await store.status()
     assert status.sealed is True
+    with pytest.raises(JetStreamError):
+        await store.put("b", b"blocked")
 
 
 async def test_add_link_points_at_target(jetstream: JetStream) -> None:
@@ -276,9 +281,7 @@ async def test_digest_is_sha256_of_payload(jetstream: JetStream) -> None:
     payload = b"the quick brown fox"
     info = await store.put("file", payload)
 
-    import base64
-
-    expected = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode()
+    expected = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode()
     assert info.digest == f"SHA-256={expected}"
 
 
@@ -303,3 +306,42 @@ async def test_object_info_modified_populated_from_message_time(jetstream: JetSt
     info = await store.get_info("file")
     assert isinstance(info, ObjectInfo)
     assert info.modified.tzinfo is not None
+
+
+async def test_bucket_length_and_characters(jetstream: JetStream) -> None:
+    await create_object_store(jetstream, bucket="a" * 251)
+    for name in ("a" * 252, "bad\n", "bad.name"):
+        with pytest.raises(InvalidBucketNameError):
+            await create_object_store(jetstream, bucket=name)
+
+
+async def test_rejects_mixed_bucket_arguments(jetstream: JetStream) -> None:
+    with pytest.raises(TypeError):
+        await create_object_store(jetstream, ObjectStoreConfig("files"), replicas=2)
+
+
+async def test_chunk_size_bounds(jetstream: JetStream) -> None:
+    store = await create_object_store(jetstream, bucket="files")
+    for size in (-1, 2**32):
+        with pytest.raises(ValueError):
+            await store.put(ObjectMeta("bad", options=ObjectMetaOptions(max_chunk_size=size)), b"data")
+    meta = ObjectMeta("empty", options=ObjectMetaOptions(max_chunk_size=0))
+    info = await store.put(meta)
+    assert info.options.max_chunk_size == DEFAULT_CHUNK_SIZE
+    assert meta.options.max_chunk_size == 0
+
+
+async def test_rejects_scalar_headers(jetstream: JetStream) -> None:
+    store = await create_object_store(jetstream, bucket="files")
+    with pytest.raises(TypeError):
+        await store.put(ObjectMeta("file", headers={"X-Tag": "one"}), b"data")  # type: ignore[dict-item]
+    assert (await store.status()).stream_info.state.messages == 0
+
+
+async def test_list_objects_multiple_batches(jetstream: JetStream) -> None:
+    store = await create_object_store(jetstream, bucket="files")
+    assert [item async for item in store.list_objects()] == []
+    for i in range(35):
+        await store.put(str(i), b"x")
+    await store.delete("8")
+    assert [item.name async for item in store.list_objects()] == [str(i) for i in range(35) if i != 8]

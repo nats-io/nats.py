@@ -18,15 +18,22 @@ classifiers = [
   "Programming Language :: Python :: Implementation :: CPython",
   "Programming Language :: Python :: Implementation :: PyPy",
 ]
-dependencies = ["nats-jetstream"]
+dependencies = ["nats-core>=0.3.0", "nats-jetstream>=0.3.0"]
 
 [dependency-groups]
-dev = ["nats-server"]
+dev = [
+  "nats-server",
+  "pytest>=9.0.3",
+  "pytest-asyncio>=0.21.0",
+  "pytest-cov>=7.0.0",
+  "pytest-xdist>=3.0.0",
+]
 
 [tool.uv.build-backend]
 module-name = "nats.object"
 
 [tool.uv.sources]
+nats-core = { workspace = true }
 nats-jetstream = { workspace = true }
 nats-server = { workspace = true }
 

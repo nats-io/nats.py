@@ -1,5 +1,8 @@
 import asyncio
+import json
 import random
+import unittest
+from datetime import datetime, timezone
 
 import nats.micro
 from nats.micro import *
@@ -8,6 +11,30 @@ from nats.micro.service import *
 
 import nats
 from tests.utils import SingleServerTestCase, async_test
+
+
+class ServiceStatsTest(unittest.TestCase):
+    def test_from_dict_go_service(self):
+        # As encoded by nats.go: nanosecond start time, and no data without a stats handler.
+        payload = """{
+            "name": "svc", "id": "u6YyU1jrFz3LQbWkbjQGbk", "version": "0.1.0", "metadata": {},
+            "type": "io.nats.micro.v1.stats_response",
+            "started": "2026-12-01T10:20:30.123456789Z",
+            "endpoints": [{
+                "name": "echo", "subject": "echo", "queue_group": "q",
+                "num_requests": 1, "num_errors": 0, "last_error": "",
+                "processing_time": 1000, "average_processing_time": 1000
+            }]
+        }"""
+        stats = ServiceStats.from_dict(json.loads(payload))
+        self.assertEqual(stats.started, datetime(2026, 12, 1, 10, 20, 30, 123456, tzinfo=timezone.utc))
+        self.assertEqual(stats.endpoints[0].num_requests, 1)
+        self.assertIsNone(stats.endpoints[0].data)
+
+    def test_dict_round_trip(self):
+        started = datetime(2026, 12, 1, 10, 20, 30, 123000, tzinfo=timezone.utc)
+        stats = ServiceStats(id="id", name="svc", version="0.1.0", started=started)
+        self.assertEqual(ServiceStats.from_dict(stats.to_dict()), stats)
 
 
 class MicroServiceTest(SingleServerTestCase):

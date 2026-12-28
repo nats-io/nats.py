@@ -21,6 +21,7 @@ from typing import (
 from nats.aio.client import Client
 from nats.aio.msg import Msg
 from nats.aio.subscription import Subscription
+from nats.js.api import Base
 
 from .request import Handler, Request, ServiceError
 
@@ -153,7 +154,7 @@ class EndpointStats:
             last_error=data["last_error"],
             processing_time=data["processing_time"],
             average_processing_time=data["average_processing_time"],
-            data=data["data"],
+            data=data.get("data"),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -525,7 +526,7 @@ class ServiceStats(ServiceIdentity):
             id=data["id"],
             name=data["name"],
             version=data["version"],
-            started=datetime.strptime(data["started"], "%Y-%m-%dT%H:%M:%S.%fZ"),
+            started=Base._parse_utc_iso(data["started"]),
             endpoints=[EndpointStats.from_dict(endpoint) for endpoint in data["endpoints"]],
             metadata=data["metadata"],
         )

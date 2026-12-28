@@ -605,6 +605,22 @@ class PullConsumer(Consumer):
         """Exit the consumer context."""
         await self.close()
 
+    def _pull_batch_size(self, max_messages: int | None, max_bytes: int | None) -> int:
+        """Return the message count to request for the given limits."""
+        if max_messages is not None:
+            return max_messages
+        if max_bytes is None:
+            return 100
+        if max_bytes <= 0:
+            # The server treats these as no byte limit at all.
+            raise ValueError("max_bytes must be greater than 0")
+
+        # The server rejects a pull whose batch exceeds the consumer's max_batch.
+        max_batch = self._info.config.max_batch
+        if max_batch is not None and max_batch > 0:
+            return min(_BYTE_LIMITED_BATCH_SIZE, max_batch)
+        return _BYTE_LIMITED_BATCH_SIZE
+
     async def next(
         self,
         max_wait: float = 5.0,
@@ -683,18 +699,19 @@ class PullConsumer(Consumer):
 
         Returns:
             MessageStream for manual message consumption
+
+        Raises:
+            ValueError: If both max_messages and max_bytes are specified, or if max_bytes is not positive
         """
         # ADR-37: Users cannot specify both max_messages and max_bytes simultaneously
         if max_messages is not None and max_bytes is not None:
             raise ValueError("Cannot specify both max_messages and max_bytes simultaneously")
 
+        batch = self._pull_batch_size(max_messages, max_bytes)
+
         jetstream = self._stream._jetstream
         inbox = new_inbox()
         subscription = await jetstream.client.subscribe(inbox)
-
-        batch = max_messages
-        if batch is None:
-            batch = _BYTE_LIMITED_BATCH_SIZE if max_bytes is not None else 100
 
         stream = PullMessageStream(
             consumer=self,
@@ -769,12 +786,13 @@ class PullConsumer(Consumer):
             MessageBatch containing the fetched messages
 
         Raises:
-            ValueError: If both max_messages and max_bytes are specified, or neither is specified
+            ValueError: If both max_messages and max_bytes are specified, or neither is specified,
+                or if max_bytes is not positive
         """
         if (max_messages is None) == (max_bytes is None):
             raise ValueError("Must specify exactly one of max_messages or max_bytes")
 
-        batch_size = max_messages if max_messages is not None else _BYTE_LIMITED_BATCH_SIZE
+        batch_size = self._pull_batch_size(max_messages, max_bytes)
 
         return await self._fetch(
             batch=batch_size,
@@ -835,12 +853,13 @@ class PullConsumer(Consumer):
             MessageBatch containing the available messages
 
         Raises:
-            ValueError: If both max_messages and max_bytes are specified, or neither is specified
+            ValueError: If both max_messages and max_bytes are specified, or neither is specified,
+                or if max_bytes is not positive
         """
         if (max_messages is None) == (max_bytes is None):
             raise ValueError("Must specify exactly one of max_messages or max_bytes")
 
-        batch_size = max_messages if max_messages is not None else _BYTE_LIMITED_BATCH_SIZE
+        batch_size = self._pull_batch_size(max_messages, max_bytes)
 
         return await self._fetch(
             batch=batch_size,

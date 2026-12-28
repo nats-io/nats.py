@@ -248,6 +248,54 @@ async def test_exact_byte_budget_with_raw_headers(jetstream: JetStream, server: 
     assert batch.error is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["fetch_nowait", "fetch"])
+async def test_max_bytes_respects_consumer_max_batch(jetstream: JetStream, method: str):
+    """A byte-limited pull stays within the consumer's max_batch instead of being rejected."""
+    stream = await jetstream.create_stream(name="test_bytes_max_batch", subjects=["CAPPED"])
+    for i in range(3):
+        await jetstream.publish("CAPPED", f"message {i}".encode())
+    consumer = await stream.create_consumer(name="capped", max_batch=2)
+
+    batch = await getattr(consumer, method)(max_bytes=4096)
+    messages = await asyncio.wait_for(_collect(batch), timeout=5)
+    assert [msg.data for msg in messages] == [b"message 0", b"message 1"]
+    assert batch.error is None
+
+
+@pytest.mark.asyncio
+async def test_messages_max_bytes_respects_consumer_max_batch(jetstream: JetStream):
+    """A byte-limited stream delivers messages from a consumer with max_batch set."""
+    stream = await jetstream.create_stream(name="test_stream_max_batch", subjects=["CAPPED"])
+    for i in range(3):
+        await jetstream.publish("CAPPED", f"message {i}".encode())
+    consumer = await stream.create_consumer(name="capped", max_batch=2)
+
+    messages = await consumer.messages(max_bytes=4096)
+    try:
+        received = [(await asyncio.wait_for(anext(messages), timeout=5)).data for _ in range(3)]
+    finally:
+        await messages.stop()
+    assert received == [b"message 0", b"message 1", b"message 2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_bytes", [0, -1])
+@pytest.mark.parametrize("method", ["fetch_nowait", "fetch", "messages"])
+async def test_nonpositive_max_bytes_is_rejected_before_pulling(jetstream: JetStream, method: str, max_bytes: int):
+    """An invalid byte budget raises without consuming any messages."""
+    stream = await jetstream.create_stream(name="test_bad_max_bytes", subjects=["BADBYTES"])
+    for _ in range(3):
+        await jetstream.publish("BADBYTES", b"data")
+    consumer = await stream.create_consumer(name="bad_max_bytes", ack_policy="none")
+
+    with pytest.raises(ValueError, match="max_bytes must be greater than 0"):
+        await getattr(consumer, method)(max_bytes=max_bytes)
+
+    batch = await consumer.fetch_nowait(max_messages=3)
+    assert len(await _collect(batch)) == 3
+
+
 async def _collect(batch):
     return [msg async for msg in batch]
 

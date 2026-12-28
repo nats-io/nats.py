@@ -319,6 +319,34 @@ async def test_subscription_next_with_timeout_raises_on_timeout(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ConnectionError, asyncio.CancelledError])
+async def test_unsubscribe_closes_locally_even_if_send_fails(client, monkeypatch, failure):
+    sub = await client.subscribe("unsub.failure")
+    delivered = asyncio.Event()
+    sub.add_callback(lambda _: delivered.set())
+    await client.publish(sub.subject, b"queued")
+    await client.flush()
+    await asyncio.wait_for(delivered.wait(), timeout=1)
+    assert sub.pending == (1, 6)
+
+    async def fail_write(data):
+        assert data.startswith(b"UNSUB ")
+        raise failure
+
+    with monkeypatch.context() as transport:
+        transport.setattr(client._connection, "write", fail_write)
+        with pytest.raises(failure):
+            await sub.unsubscribe()
+        await sub.unsubscribe()  # Repeated teardown must not write again.
+
+    assert sub.closed
+    assert sub.pending == (0, 0)
+    assert sub not in client._subscriptions.values()
+    with pytest.raises(RuntimeError, match="closed"):
+        await sub.next(timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_subscription_unsubscribe_stops_receiving(client):
     """Test that unsubscribing stops receiving any further messages."""
     test_subject = f"test.unsub.{uuid.uuid4()}"

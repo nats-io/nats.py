@@ -131,6 +131,9 @@ class ConsumerConfig:
     sample_freq: str | None = None
     """Sets the percentage of acknowledgments that should be sampled for observability."""
 
+    sourcing: bool | None = None
+    """Whether the server uses this consumer for sourcing or mirroring."""
+
     @classmethod
     def from_response(cls, config: api.ConsumerConfig, *, strict: bool = False) -> ConsumerConfig:
         """Create a ConsumerConfig from an API response."""
@@ -189,6 +192,7 @@ class ConsumerConfig:
         priority_timeout = config.pop("priority_timeout", None)
         rate_limit_bps = config.pop("rate_limit_bps", None)
         sample_freq = config.pop("sample_freq", None)
+        sourcing = config.pop("sourcing", None)
 
         # Check for unconsumed fields
         if strict and config:
@@ -229,6 +233,7 @@ class ConsumerConfig:
             priority_timeout=priority_timeout,
             rate_limit_bps=rate_limit_bps,
             sample_freq=sample_freq,
+            sourcing=sourcing,
         )
 
     def to_request(self) -> dict[str, Any]:
@@ -347,8 +352,10 @@ class ConsumerInfo:
     def from_response(cls, data: api.ConsumerInfo, *, strict: bool = False) -> ConsumerInfo:
         stream_name = data.pop("stream_name")
         name = data.pop("name")
-        config_data = data.pop("config")
-        config = ConsumerConfig.from_response(config_data, strict=strict)
+        config_data = data.pop("config", None)
+        config = (
+            ConsumerConfig.from_response(config_data, strict=strict) if config_data is not None else ConsumerConfig()
+        )
         created_str = data.pop("created")
         created = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
         delivered = data.pop("delivered")

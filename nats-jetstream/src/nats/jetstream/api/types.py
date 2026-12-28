@@ -1,4 +1,4 @@
-from typing import Any, Literal, NotRequired, TypedDict, Union
+from typing import Literal, NotRequired, TypedDict, Union
 
 
 class SubjectTransform(TypedDict):
@@ -24,10 +24,10 @@ class ExternalStreamSource(TypedDict):
 class StreamConsumerSource(TypedDict):
     """Pre-created push-durable consumer configuration for stream sourcing/mirroring (ADR-60)"""
 
-    name: str
+    name: NotRequired[str]
     """Consumer name"""
 
-    deliver_subject: str
+    deliver_subject: NotRequired[str]
     """The subject to deliver messages to"""
 
 
@@ -51,7 +51,7 @@ class StreamSource(TypedDict):
     opt_start_time: NotRequired[str]
     """Time stamp to start replicating from"""
 
-    subject_transforms: NotRequired[Any]
+    subject_transforms: NotRequired[list[SubjectTransform]]
     """The subject filtering sources and associated destination transforms"""
 
 
@@ -98,7 +98,10 @@ class StreamSourceInfo(TypedDict):
     name: str
     """The name of the Stream being replicated"""
 
-    subject_transforms: NotRequired[Any]
+    seq: NotRequired[int]
+    """The last stream sequence received from the source"""
+
+    subject_transforms: NotRequired[list[SubjectTransform]]
     """The subject filtering sources and associated destination transforms"""
 
 
@@ -108,7 +111,7 @@ class LostStreamData(TypedDict):
     bytes: NotRequired[int]
     """The number of bytes that were lost"""
 
-    msgs: NotRequired[Any]
+    msgs: NotRequired[list[int] | None]
     """The messages that were lost"""
 
 
@@ -126,7 +129,7 @@ class Placement(TypedDict):
 
 
 class PeerInfo(TypedDict):
-    active: float
+    active: int
     """Nanoseconds since this peer was last seen"""
 
     current: bool
@@ -138,14 +141,81 @@ class PeerInfo(TypedDict):
     name: str
     """The server name of the peer"""
 
-    observer: NotRequired[bool]
-    """Indicates if the server is running as an observer only"""
-
     offline: NotRequired[bool]
     """Indicates the node is considered offline by the group"""
 
+    peer: NotRequired[str]
+    """The unique ID for the peer"""
+
+    pending: NotRequired[bool]
+    """Indicates the peer is part of the assignment but not yet a member of the Raft group, or is being removed"""
+
+
+class DesiredPeerInfo(TypedDict):
+    """A minimal version of peer info describing a peer in the desired peer set"""
+
+    name: str
+    """The unique name for the peer"""
+
+    offline: NotRequired[bool]
+    """Indicates the peer has not been seen recently"""
+
+    peer: str
+    """The unique ID for the peer"""
+
+
+class DesiredClusterInfoOrigin(TypedDict):
+    """The configuration a reconfiguration can be rolled back to if it is canceled"""
+
+    placement: NotRequired[Placement]
+    """Original placement before it was updated"""
+
+    replicas: int
+    """Original replicas before it was updated"""
+
+    retention: NotRequired[Literal["limits", "interest", "workqueue"]]
+    """When changing between retention policies, this retention remains active until unset"""
+
+
+MigrationStatusType = Literal["meta", "membership", "snapshot", "catchup", "quorum", "blocked", "unavailable"]
+
+
+class DesiredClusterInfoStatus(TypedDict):
+    """What the group leader is currently doing to reach the desired state, or what it is waiting on"""
+
+    description: str
+    """A short status line describing what the group leader is currently doing, or what it is waiting on"""
+
+    err: NotRequired[str]
+    """The underlying failure behind this status, if it had one"""
+
+    type: MigrationStatusType
+    """Classifies the description by what has to change for the migration to advance"""
+
+
+class DesiredClusterInfo(TypedDict):
+    """The desired set of servers that should make up the stream or consumer"""
+
+    created: str
+    """When the desired state was recorded on the assignment"""
+
+    name: NotRequired[str]
+    """Name of the target cluster the group should end up in"""
+
+    origin: NotRequired[DesiredClusterInfoOrigin]
+    """The configuration the reconfiguration can be rolled back to if it is canceled"""
+
+    replicas: NotRequired[list[DesiredPeerInfo]]
+    """The peers chosen to be the final peer set"""
+
+    status: NotRequired[DesiredClusterInfoStatus]
+    """What the group leader is currently doing to reach the desired state, or what it is waiting on"""
+
 
 class ClusterInfo(TypedDict):
+    desired: NotRequired[DesiredClusterInfo]
+    """The desired set of servers that should make up the stream or consumer"""
+
     leader: NotRequired[str]
     """The server name of the RAFT leader"""
 
@@ -160,6 +230,12 @@ class ClusterInfo(TypedDict):
 
     replicas: NotRequired[list[PeerInfo]]
     """The members of the RAFT cluster"""
+
+    system_account: NotRequired[bool]
+    """Indicates the group is owned by the system account"""
+
+    traffic_account: NotRequired[str]
+    """The account used for replication traffic"""
 
 
 class ApiStats(TypedDict):
@@ -237,6 +313,12 @@ class AccountInfo(TypedDict):
 
     memory: int
     """Memory Storage being used for Stream Message storage"""
+
+    reserved_memory: NotRequired[int]
+    """Bytes that is reserved for memory usage by this account on the server"""
+
+    reserved_storage: NotRequired[int]
+    """Bytes that is reserved for disk usage by this account on the server"""
 
     storage: int
     """File Storage being used for Stream Message storage"""
@@ -467,7 +549,7 @@ class ConsumerConfig(TypedDict):
     priority_policy: NotRequired[PriorityPolicy]
     """The priority policy the consumer is set to"""
 
-    priority_timeout: NotRequired[Any]
+    priority_timeout: NotRequired[int]
     """For pinned_client priority policy how long before the client times out"""
 
     rate_limit_bps: NotRequired[int]
@@ -479,6 +561,9 @@ class ConsumerConfig(TypedDict):
     sample_freq: NotRequired[str]
     """Sets the percentage of acknowledgments that should be sampled for observability"""
 
+    sourcing: NotRequired[bool]
+    """Indicates the consumer is used for stream sourcing or mirroring"""
+
 
 class ConsumerInfo(TypedDict):
     ack_floor: SequenceInfo
@@ -486,7 +571,7 @@ class ConsumerInfo(TypedDict):
 
     cluster: NotRequired[ClusterInfo]
 
-    config: ConsumerConfig
+    config: NotRequired[ConsumerConfig]
 
     created: str
     """The time the Consumer was created"""
@@ -537,7 +622,7 @@ class Republish(TypedDict):
     headers_only: NotRequired[bool]
     """Only send message headers, no bodies"""
 
-    src: str
+    src: NotRequired[str]
     """The source subject to republish"""
 
 
@@ -552,30 +637,6 @@ class StreamAlternate(TypedDict):
 
     name: str
     """The mirror stream name"""
-
-
-class StreamInfo(TypedDict):
-    alternates: NotRequired[list[StreamAlternate]]
-    """List of mirrors sorted by priority"""
-
-    cluster: NotRequired[ClusterInfo]
-
-    config: Any
-    """The active configuration for the Stream"""
-
-    created: str
-    """Timestamp when the stream was created"""
-
-    mirror: NotRequired[StreamSourceInfo]
-
-    sources: NotRequired[list[StreamSourceInfo]]
-    """Streams being sourced into this Stream"""
-
-    state: Any
-    """Detail about the current State of the Stream"""
-
-    ts: NotRequired[str]
-    """The server time the stream info was created"""
 
 
 class StreamState(TypedDict):
@@ -729,26 +790,32 @@ class StreamConfig(TypedDict):
     subjects: NotRequired[list[str]]
     """A list of subjects to consume, supports wildcards. Must be empty when a mirror is configured. May be empty when sources are configured."""
 
-    template_owner: NotRequired[str]
-    """When the Stream is managed by a Stream Template this identifies the template that manages the Stream."""
 
+class StreamInfo(TypedDict):
+    alternates: NotRequired[list[StreamAlternate]]
+    """List of mirrors sorted by priority"""
 
-class StreamTemplateConfig(TypedDict):
+    cluster: NotRequired[ClusterInfo]
+
     config: StreamConfig
-    """The template configuration to create Streams with"""
+    """The active configuration for the Stream"""
 
-    max_streams: int
-    """The maximum number of streams to allow using this Template"""
+    created: str
+    """Timestamp when the stream was created"""
 
-    name: str
-    """A unique name for the Template"""
+    domain: NotRequired[str]
+    """The JetStream domain the stream is in"""
 
+    mirror: NotRequired[StreamSourceInfo]
 
-class StreamTemplateInfo(TypedDict):
-    config: StreamTemplateConfig
+    sources: NotRequired[list[StreamSourceInfo]]
+    """Streams being sourced into this Stream"""
 
-    streams: list[str]
-    """List of Streams managed by this Template"""
+    state: StreamState
+    """Detail about the current State of the Stream"""
+
+    ts: NotRequired[str]
+    """The server time the stream info was created"""
 
 
 class ConsumerInfoResponse(TypedDict):
@@ -759,7 +826,7 @@ class ConsumerInfoResponse(TypedDict):
 
     cluster: NotRequired[ClusterInfo]
 
-    config: ConsumerConfig
+    config: NotRequired[ConsumerConfig]
 
     created: str
     """The time the Consumer was created"""
@@ -809,7 +876,7 @@ class StreamPurgeResponse(TypedDict):
     purged: int
     """Number of messages purged from the Stream"""
 
-    success: bool
+    success: NotRequired[bool]
 
     type: Literal["io.nats.jetstream.api.v1.stream_purge_response"]
 
@@ -824,7 +891,7 @@ class ConsumerUnpinRequest(TypedDict):
 class ConsumerDeleteResponse(TypedDict):
     """A response from the JetStream $JS.API.CONSUMER.DELETE API"""
 
-    success: bool
+    success: NotRequired[bool]
 
     type: Literal["io.nats.jetstream.api.v1.consumer_delete_response"]
 
@@ -838,14 +905,29 @@ class ConsumerGetnextRequest(TypedDict):
     expires: NotRequired[int]
     """A duration from now when the pull should expire, stated in nanoseconds, 0 for no expiry"""
 
+    group: NotRequired[str]
+    """The priority group the pull request is for"""
+
+    id: NotRequired[str]
+    """The pin ID of the client when the consumer uses the pinned_client policy"""
+
     idle_heartbeat: NotRequired[int]
     """When not 0 idle heartbeats will be sent on this interval"""
 
     max_bytes: NotRequired[int]
     """Sends at most this many bytes to the requester, limited by consumer configuration max_bytes"""
 
+    min_ack_pending: NotRequired[int]
+    """Only deliver when the consumer has at least this many unacknowledged messages"""
+
+    min_pending: NotRequired[int]
+    """Only deliver when the consumer has at least this many pending messages"""
+
     no_wait: NotRequired[bool]
     """When true a response with a 404 status header will be returned when no messages are available"""
+
+    priority: NotRequired[int]
+    """The priority of the pull request when the consumer uses the prioritized policy"""
 
 
 class StreamCreateRequest(TypedDict):
@@ -967,9 +1049,6 @@ class StreamCreateRequest(TypedDict):
     subjects: NotRequired[list[str]]
     """A list of subjects to consume, supports wildcards. Must be empty when a mirror is configured. May be empty when sources are configured."""
 
-    template_owner: NotRequired[str]
-    """When the Stream is managed by a Stream Template this identifies the template that manages the Stream."""
-
 
 class ConsumerNamesResponse(TypedDict):
     """A response from the JetStream $JS.API.CONSUMER.NAMES API"""
@@ -993,18 +1072,24 @@ class StreamCreateResponse(TypedDict):
 
     cluster: NotRequired[ClusterInfo]
 
-    config: Any
+    config: StreamConfig
     """The active configuration for the Stream"""
 
     created: str
     """Timestamp when the stream was created"""
+
+    did_create: NotRequired[bool]
+    """Indicates the stream was created by this request rather than already existing"""
+
+    domain: NotRequired[str]
+    """The JetStream domain the stream is in"""
 
     mirror: NotRequired[StreamSourceInfo]
 
     sources: NotRequired[list[StreamSourceInfo]]
     """Streams being sourced into this Stream"""
 
-    state: Any
+    state: StreamState
     """Detail about the current State of the Stream"""
 
     ts: NotRequired[str]
@@ -1019,21 +1104,10 @@ class ConsumerListRequest(TypedDict):
     offset: int
 
 
-class StreamTemplateCreateResponse(TypedDict):
-    """A response from the JetStream $JS.API.STREAM.TEMPLATE.CREATE API"""
-
-    config: StreamTemplateConfig
-
-    streams: list[str]
-    """List of Streams managed by this Template"""
-
-    type: Literal["io.nats.jetstream.api.v1.stream_template_create_response"]
-
-
 class MetaLeaderStepdownResponse(TypedDict):
     """A response from the JetStream $JS.API.META.LEADER.STEPDOWN API"""
 
-    success: bool
+    success: NotRequired[bool]
     """If the leader successfully stood down"""
 
     type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_leader_stepdown_response"]]
@@ -1178,16 +1252,13 @@ class StreamUpdateRequest(TypedDict):
     subjects: NotRequired[list[str]]
     """A list of subjects to consume, supports wildcards. Must be empty when a mirror is configured. May be empty when sources are configured."""
 
-    template_owner: NotRequired[str]
-    """When the Stream is managed by a Stream Template this identifies the template that manages the Stream."""
-
 
 class StreamSnapshotResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.SNAPSHOT API"""
 
-    config: StreamConfig
+    config: NotRequired[StreamConfig]
 
-    state: StreamState
+    state: NotRequired[StreamState]
 
     type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_snapshot_response"]]
 
@@ -1195,7 +1266,7 @@ class StreamSnapshotResponse(TypedDict):
 class StreamRemovePeerResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.PEER.REMOVE API"""
 
-    success: bool
+    success: NotRequired[bool]
     """If the peer was successfully removed"""
 
     type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_remove_peer_response"]]
@@ -1204,17 +1275,9 @@ class StreamRemovePeerResponse(TypedDict):
 class StreamMsgDeleteResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.MSG.DELETE API"""
 
-    success: bool
+    success: NotRequired[bool]
 
     type: Literal["io.nats.jetstream.api.v1.stream_msg_delete_response"]
-
-
-class StreamTemplateDeleteResponse(TypedDict):
-    """A response from the JetStream $JS.API.STREAM.TEMPLATE.DELETE API"""
-
-    success: bool
-
-    type: Literal["io.nats.jetstream.api.v1.stream_template_delete_response"]
 
 
 class StreamMsgDeleteRequest(TypedDict):
@@ -1230,7 +1293,7 @@ class StreamMsgDeleteRequest(TypedDict):
 class StreamDeleteResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.DELETE API"""
 
-    success: bool
+    success: NotRequired[bool]
 
     type: Literal["io.nats.jetstream.api.v1.stream_delete_response"]
 
@@ -1250,31 +1313,6 @@ class ConsumerPauseResponse(TypedDict):
     type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_pause_response"]]
 
 
-class StreamTemplateNamesResponse(TypedDict):
-    """A response from the JetStream $JS.API.STREAM.TEMPLATE.NAMES API"""
-
-    consumers: NotRequired[list[str]]
-
-    limit: int
-
-    offset: int
-
-    total: int
-
-    type: Literal["io.nats.jetstream.api.v1.stream_template_names_response"]
-
-
-class StreamTemplateInfoResponse(TypedDict):
-    """A response from the JetStream $JS.API.STREAM.TEMPLATE.INFO API"""
-
-    config: StreamTemplateConfig
-
-    streams: list[str]
-    """List of Streams managed by this Template"""
-
-    type: Literal["io.nats.jetstream.api.v1.stream_template_info_response"]
-
-
 class StreamLeaderStepdownRequest(TypedDict):
     """A request for the JetStream $JS.API.STREAM.LEADER.STEPDOWN API"""
 
@@ -1290,11 +1328,14 @@ class StreamInfoResponse(TypedDict):
 
     cluster: NotRequired[ClusterInfo]
 
-    config: Any
+    config: StreamConfig
     """The active configuration for the Stream"""
 
     created: str
     """Timestamp when the stream was created"""
+
+    domain: NotRequired[str]
+    """The JetStream domain the stream is in"""
 
     limit: NotRequired[int]
 
@@ -1305,7 +1346,7 @@ class StreamInfoResponse(TypedDict):
     sources: NotRequired[list[StreamSourceInfo]]
     """Streams being sourced into this Stream"""
 
-    state: Any
+    state: StreamState
     """Detail about the current State of the Stream"""
 
     total: NotRequired[int]
@@ -1324,7 +1365,7 @@ class ConsumerCreateResponse(TypedDict):
 
     cluster: NotRequired[ClusterInfo]
 
-    config: ConsumerConfig
+    config: NotRequired[ConsumerConfig]
 
     created: str
     """The time the Consumer was created"""
@@ -1376,7 +1417,7 @@ class ConsumerResetResponse(TypedDict):
 
     cluster: NotRequired[ClusterInfo]
 
-    config: ConsumerConfig
+    config: NotRequired[ConsumerConfig]
 
     created: str
     """The time the Consumer was created"""
@@ -1445,6 +1486,9 @@ class StreamSnapshotRequest(TypedDict):
     no_consumers: NotRequired[bool]
     """When true consumer states and configurations will not be present in the snapshot"""
 
+    window_size: NotRequired[int]
+    """The number of bytes that may be outstanding before the server waits for acknowledgment"""
+
 
 class StreamListResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.LIST API"""
@@ -1453,6 +1497,9 @@ class StreamListResponse(TypedDict):
 
     missing: NotRequired[list[str]]
     """In clustered environments gathering Stream info might time out, this list would be a list of Streams for which information was not obtainable"""
+
+    offline: NotRequired[dict[str, str]]
+    """Offline streams mapped to the reason they are offline"""
 
     offset: int
 
@@ -1523,7 +1570,7 @@ class StreamListRequest(TypedDict):
 class MetaServerRemoveResponse(TypedDict):
     """A response from the JetStream $JS.API.SERVER.REMOVE API"""
 
-    success: bool
+    success: NotRequired[bool]
     """If the peer was successfully removed"""
 
     type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_server_remove_response"]]
@@ -1544,6 +1591,12 @@ class AccountInfoResponse(TypedDict):
 
     memory: int
     """Memory Storage being used for Stream Message storage"""
+
+    reserved_memory: NotRequired[int]
+    """Bytes that is reserved for memory usage by this account on the server"""
+
+    reserved_storage: NotRequired[int]
+    """Bytes that is reserved for disk usage by this account on the server"""
 
     storage: int
     """File Storage being used for Stream Message storage"""
@@ -1595,11 +1648,11 @@ class AccountPurgeResponse(TypedDict):
 class StreamNamesResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.NAMES API"""
 
-    consumers: NotRequired[list[str]]
-
     limit: int
 
     offset: int
+
+    streams: list[str] | None
 
     total: int
 
@@ -1614,18 +1667,21 @@ class StreamUpdateResponse(TypedDict):
 
     cluster: NotRequired[ClusterInfo]
 
-    config: Any
+    config: StreamConfig
     """The active configuration for the Stream"""
 
     created: str
     """Timestamp when the stream was created"""
+
+    domain: NotRequired[str]
+    """The JetStream domain the stream is in"""
 
     mirror: NotRequired[StreamSourceInfo]
 
     sources: NotRequired[list[StreamSourceInfo]]
     """Streams being sourced into this Stream"""
 
-    state: Any
+    state: StreamState
     """Detail about the current State of the Stream"""
 
     ts: NotRequired[str]
@@ -1637,7 +1693,7 @@ class StreamUpdateResponse(TypedDict):
 class ConsumerLeaderStepdownResponse(TypedDict):
     """A response from the JetStream $JS.API.CONSUMER.LEADER.STEPDOWN API"""
 
-    success: bool
+    success: NotRequired[bool]
     """If the leader successfully stood down"""
 
     type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_leader_stepdown_response"]]
@@ -1657,7 +1713,7 @@ class ConsumerUnpinResponse(TypedDict):
 
     error: NotRequired[ErrorResponse]
 
-    type: Literal["io.nats.jetstream.api.v1.consumer_pause_response"]
+    type: Literal["io.nats.jetstream.api.v1.consumer_unpin_response"]
 
 
 class MetaLeaderStepdownRequest(TypedDict):
@@ -1691,7 +1747,7 @@ class StreamRestoreRequest(TypedDict):
 class StreamLeaderStepdownResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.LEADER.STEPDOWN API"""
 
-    success: bool
+    success: NotRequired[bool]
     """If the leader successfully stood down"""
 
     type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_leader_stepdown_response"]]
@@ -1715,6 +1771,9 @@ class StreamMsgGetRequest(TypedDict):
     next_by_subj: NotRequired[str]
     """Combined with sequence gets the next message for a subject with the given sequence or higher"""
 
+    no_hdr: NotRequired[bool]
+    """Return the message without its headers"""
+
     seq: NotRequired[int]
     """Stream sequence number of the message to retrieve, cannot be combined with last_by_subj"""
 
@@ -1736,6 +1795,12 @@ class ConsumerListResponse(TypedDict):
 
     limit: int
 
+    missing: NotRequired[list[str]]
+    """Names of consumers whose info could not be retrieved"""
+
+    offline: NotRequired[dict[str, str]]
+    """Offline consumers mapped to the reason they are offline"""
+
     offset: int
 
     total: int
@@ -1746,22 +1811,9 @@ class ConsumerListResponse(TypedDict):
 class StreamMsgGetResponse(TypedDict):
     """A response from the JetStream $JS.API.STREAM.MSG.GET API"""
 
-    message: StoredMessage
+    message: NotRequired[StoredMessage]
 
     type: Literal["io.nats.jetstream.api.v1.stream_msg_get_response"]
-
-
-class StreamTemplateCreateRequest(TypedDict):
-    """A request to the JetStream $JS.API.STREAM.TEMPLATE.CREATE API"""
-
-    config: StreamConfig
-    """The template configuration to create Streams with"""
-
-    max_streams: int
-    """The maximum number of streams to allow using this Template"""
-
-    name: str
-    """A unique name for the Template"""
 
 
 class ConsumerLeaderStepdownRequest(TypedDict):
@@ -1771,7 +1823,140 @@ class ConsumerLeaderStepdownRequest(TypedDict):
     """Placement directives to consider when placing the leader"""
 
 
-class StreamTemplateNamesRequest(TypedDict):
-    """A request to the JetStream $JS.API.CONSUMER.LIST API"""
+class StreamCancelMoveResponse(TypedDict):
+    """A response from the JetStream $JS.API.ACCOUNT.STREAM.CANCEL_MOVE API"""
 
-    offset: int
+    alternates: NotRequired[list[StreamAlternate]]
+    """List of mirrors sorted by priority"""
+
+    cluster: NotRequired[ClusterInfo]
+
+    config: StreamConfig
+    """The active configuration for the Stream"""
+
+    created: str
+    """Timestamp when the stream was created"""
+
+    domain: NotRequired[str]
+    """The JetStream domain the stream is in"""
+
+    mirror: NotRequired[StreamSourceInfo]
+
+    sources: NotRequired[list[StreamSourceInfo]]
+    """Streams being sourced into this Stream"""
+
+    state: StreamState
+    """Detail about the current State of the Stream"""
+
+    ts: NotRequired[str]
+    """The server time the stream info was created"""
+
+    type: Literal["io.nats.jetstream.api.v1.stream_cancel_move_response"]
+
+
+class StreamEvacuatePeerRequest(TypedDict):
+    """A request to the JetStream $JS.API.STREAM.PEER.EVACUATE API"""
+
+    peer: str
+    """Server name or peer ID of the peer to evacuate"""
+
+
+class StreamEvacuatePeerResponse(TypedDict):
+    """A response from the JetStream $JS.API.STREAM.PEER.EVACUATE API"""
+
+    success: NotRequired[bool]
+    """If the peer evacuation was successfully started"""
+
+    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_evacuate_peer_response"]]
+
+
+class ConsumerRemovePeerRequest(TypedDict):
+    """A request to the JetStream $JS.API.CONSUMER.PEER.REMOVE API"""
+
+    peer: str
+    """Server name or peer ID of the peer to remove"""
+
+
+class ConsumerRemovePeerResponse(TypedDict):
+    """A response from the JetStream $JS.API.CONSUMER.PEER.REMOVE API"""
+
+    success: NotRequired[bool]
+    """If the peer was successfully removed"""
+
+    type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_remove_peer_response"]]
+
+
+class ConsumerEvacuatePeerRequest(TypedDict):
+    """A request to the JetStream $JS.API.CONSUMER.PEER.EVACUATE API"""
+
+    peer: str
+    """Server name or peer ID of the peer to evacuate"""
+
+
+class ConsumerEvacuatePeerResponse(TypedDict):
+    """A response from the JetStream $JS.API.CONSUMER.PEER.EVACUATE API"""
+
+    success: NotRequired[bool]
+    """If the peer evacuation was successfully started"""
+
+    type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_evacuate_peer_response"]]
+
+
+class MetaServerEvacuateRequest(TypedDict):
+    """A request to the JetStream $JS.API.SERVER.EVACUATE API"""
+
+    peer: NotRequired[str]
+    """The name of the server to evacuate from the meta group"""
+
+    peer_id: NotRequired[str]
+    """Peer ID of the peer to be evacuated, used instead of the server name when specified"""
+
+
+class MetaServerEvacuateResponse(TypedDict):
+    """A response from the JetStream $JS.API.SERVER.EVACUATE API"""
+
+    success: NotRequired[bool]
+    """If the server evacuation was successfully started"""
+
+    type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_server_evacuate_response"]]
+
+
+class MetaRescueRequest(TypedDict):
+    """A request to the JetStream $JS.API.META.RESCUE API"""
+
+    quorum_needed: int
+    """The number of servers that will now be required to form a quorum"""
+
+
+class MetaRescueResponse(TypedDict):
+    """A response from the JetStream $JS.API.META.RESCUE API"""
+
+    new_quorum: NotRequired[int]
+    """The effective quorum after the rescue was applied"""
+
+    prev_quorum: NotRequired[int]
+    """The effective quorum before the rescue was applied"""
+
+    server: str
+    """The server name of the responding server"""
+
+    server_id: str
+    """The server ID of the responding server"""
+
+    type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_rescue_response"]]
+
+
+class MetaServerStreamMoveRequest(TypedDict):
+    """A request to the JetStream $JS.API.ACCOUNT.STREAM.MOVE API"""
+
+    cluster: NotRequired[str]
+    """The cluster the server is in"""
+
+    domain: NotRequired[str]
+    """The domain the server is in"""
+
+    server: NotRequired[str]
+    """Server name of the peer to be evacuated"""
+
+    tags: NotRequired[list[str]]
+    """Ephemeral placement tags for the move"""

@@ -37,6 +37,7 @@ PersistMode = Literal["default", "async"]
 
 if TYPE_CHECKING:
     from . import JetStream, api
+    from .api.types import DesiredClusterInfo
 
 
 @dataclass
@@ -257,6 +258,9 @@ class StreamSourceInfo:
     subject_transforms: Any | None = None
     """The subject filtering sources and associated destination transforms."""
 
+    seq: int | None = None
+    """The last stream sequence received from the source."""
+
     @classmethod
     def from_response(cls, data: api.StreamSourceInfo, *, strict: bool = False) -> StreamSourceInfo:
         name = data.pop("name")
@@ -271,11 +275,14 @@ class StreamSourceInfo:
         if external_data:
             external = ExternalStreamSource.from_response(external_data, strict=strict)
 
+        seq = data.pop("seq", None)
+
         # Check for unconsumed fields
         if strict and data:
             raise ValueError(f"StreamSourceInfo.from_response() has unconsumed fields: {list(data.keys())}")
 
         return cls(
+            seq=seq,
             name=name,
             lag=lag,
             active=active,
@@ -416,6 +423,12 @@ class PeerInfo:
     observer: bool | None = None
     """Indicates if the server is running as an observer only."""
 
+    peer: str | None = None
+    """The unique ID of the peer."""
+
+    pending: bool | None = None
+    """Whether the peer is joining or leaving the Raft group."""
+
     @classmethod
     def from_response(cls, data: api.PeerInfo, *, strict: bool = False) -> PeerInfo:
         name = data.pop("name")
@@ -425,11 +438,16 @@ class PeerInfo:
         offline = data.pop("offline", None)
         observer = data.pop("observer", None)
 
+        peer = data.pop("peer", None)
+        pending = data.pop("pending", None)
+
         # Check for unconsumed fields
         if strict and data:
             raise ValueError(f"PeerInfo.from_response() has unconsumed fields: {list(data.keys())}")
 
         return cls(
+            peer=peer,
+            pending=pending,
             name=name,
             current=current,
             active=active,
@@ -458,6 +476,15 @@ class ClusterInfo:
     leader_since: datetime | None = None
     """The time the current leader was elected."""
 
+    desired: DesiredClusterInfo | None = None
+    """The target cluster and replica assignment."""
+
+    system_account: bool | None = None
+    """Whether the system account owns the group."""
+
+    traffic_account: str | None = None
+    """The account used for replication traffic."""
+
     @classmethod
     def from_response(cls, data: api.ClusterInfo, *, strict: bool = False) -> ClusterInfo:
         name = data.pop("name", None)
@@ -472,11 +499,18 @@ class ClusterInfo:
         if replicas_data:
             replicas = [PeerInfo.from_response(r, strict=strict) for r in replicas_data]
 
+        desired = data.pop("desired", None)
+        system_account = data.pop("system_account", None)
+        traffic_account = data.pop("traffic_account", None)
+
         # Check for unconsumed fields
         if strict and data:
             raise ValueError(f"ClusterInfo.from_response() has unconsumed fields: {list(data.keys())}")
 
         return cls(
+            desired=desired,
+            system_account=system_account,
+            traffic_account=traffic_account,
             name=name,
             leader=leader,
             replicas=replicas,
@@ -943,8 +977,6 @@ class StreamConfig:
             result["subject_transform"] = self.subject_transform.to_request()
         if self.subjects is not None:
             result["subjects"] = self.subjects
-        if self.template_owner is not None:
-            result["template_owner"] = self.template_owner
         if self.consumer_limits is not None:
             result["consumer_limits"] = self.consumer_limits.to_request()
 

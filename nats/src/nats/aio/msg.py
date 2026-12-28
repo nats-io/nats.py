@@ -107,6 +107,8 @@ class Msg:
     async def ack(self) -> None:
         """
         ack acknowledges a message delivered by JetStream.
+
+        Raises NotJSMessageError if the message was not delivered by JetStream.
         """
         self._check_reply()
         await self._client.publish(self.reply)
@@ -115,6 +117,8 @@ class Msg:
     async def ack_sync(self, timeout: float = 1.0) -> "Msg":
         """
         ack_sync waits for the acknowledgement to be processed by the server.
+
+        Raises NotJSMessageError if the message was not delivered by JetStream.
         """
         self._check_reply()
         resp = await self._client.request(self.reply, timeout=timeout)
@@ -125,6 +129,8 @@ class Msg:
         """
         nak negatively acknowledges a message delivered by JetStream triggering a redelivery.
         if `delay` is provided, redelivery is delayed for `delay` seconds
+
+        Raises NotJSMessageError if the message was not delivered by JetStream.
         """
         self._check_reply()
         payload = Msg.Ack.Nak
@@ -140,14 +146,18 @@ class Msg:
         """
         in_progress acknowledges a message delivered by JetStream is still being worked on.
         Unlike other types of acks, an in-progress ack (+WPI) can be done multiple times.
+
+        Raises NotJSMessageError if the message was not delivered by JetStream.
         """
-        if self.reply is None or self.reply == "":
-            raise NotJSMessageError
+        # Not an already-acked check: an in-progress ack can be sent repeatedly.
+        Msg.Metadata._get_metadata_fields(self.reply)
         await self._client.publish(self.reply, Msg.Ack.Progress)
 
     async def term(self) -> None:
         """
         term terminates a message delivered by JetStream and disables redeliveries.
+
+        Raises NotJSMessageError if the message was not delivered by JetStream.
         """
         self._check_reply()
 
@@ -173,8 +183,10 @@ class Msg:
         return Msg.Metadata._get_metadata_fields(reply)
 
     def _check_reply(self) -> None:
-        if self.reply is None or self.reply == "":
-            raise NotJSMessageError
+        # A reply subject is not enough: a core NATS request-reply message also has
+        # one (an inbox), and publishing ack bytes there would send them to the
+        # requester. Only a JetStream ack subject may be replied to.
+        Msg.Metadata._get_metadata_fields(self.reply)
         if self._ackd:
             raise MsgAlreadyAckdError(self)
 

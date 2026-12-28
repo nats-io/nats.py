@@ -1,7 +1,8 @@
 import asyncio
 import unittest
+from unittest.mock import AsyncMock, Mock
 
-from nats.aio.client import Subscription
+from nats.aio.client import Client, Subscription
 from nats.errors import ProtocolError
 from nats.protocol.parser import *
 
@@ -40,6 +41,32 @@ class MockNatsClient:
 class ProtocolParserTest(unittest.TestCase):
     def setUp(self):
         self.loop = asyncio.new_event_loop()
+
+    @async_test
+    async def test_read_loop_preserves_parser_error(self):
+        client = Client()
+        client._transport = Mock()
+        client._transport.at_eof.return_value = False
+        client._transport.read = AsyncMock(return_value=42)
+        client._process_op_err = AsyncMock()
+
+        await client._read_loop()
+
+        client._process_op_err.assert_awaited_once()
+        error = client._process_op_err.await_args.args[0]
+        self.assertIsInstance(error, ProtocolError)
+        self.assertIn("expected bytes, got int", str(error))
+
+    @async_test
+    async def test_invalid_parser_input(self):
+        parser = Parser(MockNatsClient())
+        await parser.parse(b"PI")
+        with self.assertRaisesRegex(ProtocolError, "expected bytes, got int"):
+            await parser.parse(42)
+        self.assertEqual(parser.buf, b"PI")
+        await parser.parse(memoryview(b"NG\r\n"))
+        self.assertFalse(parser.buf)
+        self.assertEqual(str(ProtocolError()), "nats: protocol error")
 
     @async_test
     async def test_parse_ping(self):

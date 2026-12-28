@@ -162,7 +162,7 @@ class InvalidCallbackTypeError(Error):
 
 class ProtocolError(Error):
     def __str__(self) -> str:
-        return "nats: protocol error"
+        return str(self.args[0]) if self.args else "nats: protocol error"
 
 
 class ServerNotInPoolError(Error):

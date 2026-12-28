@@ -904,9 +904,11 @@ class JetStreamContext(JetStreamManager):
             # Reset consumer request for starting policy.
             config = self._ccreq
             config.deliver_subject = new_deliver
-            config.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
-            config.opt_start_seq = sseq
-            config.opt_start_time = None
+            # Until a message is accepted, retain the initial delivery policy.
+            if self._sseq != 0:
+                config.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
+                config.opt_start_seq = sseq
+                config.opt_start_time = None
             self._ccreq = config
 
             # Handle the creation of new consumer in a background task
@@ -981,6 +983,14 @@ class JetStreamContext(JetStreamManager):
             self._sub._received = value
 
         @property
+        def _closed(self):
+            return self._sub._closed
+
+        @_closed.setter
+        def _closed(self, value):
+            self._sub._closed = value
+
+        @property
         def _pending_size(self):
             return self._sub._pending_size
 
@@ -1013,7 +1023,9 @@ class JetStreamContext(JetStreamManager):
             Unsubscribes from a subscription, canceling any heartbeat and flow control tasks,
             and optionally limits the number of messages to process before unsubscribing.
             """
-            await super().unsubscribe(limit)
+            # The callback task belongs to the underlying subscription, so its
+            # closed state must change together with cancellation.
+            await self._sub.unsubscribe(limit)
 
             if self._sub._jsi._hbtask:
                 self._sub._jsi._hbtask.cancel()
@@ -1136,27 +1148,14 @@ class JetStreamContext(JetStreamManager):
             if connection_lost.done() and not self._nc.is_closed:
                 raise FetchDisconnectedError
 
-            interrupted = False
-
-            def interrupt(_: asyncio.Future[None]) -> None:
-                # Unblock the in-flight next_msg calls the same way Client._close
-                # does. A call that already took a message still returns it.
-                nonlocal interrupted
-                interrupted = True
-                for fut in list(self._sub._pending_next_msgs_calls.values()):
-                    fut.cancel()
-
-            connection_lost.add_done_callback(interrupt)
             try:
-                return await self._sub.next_msg(timeout=timeout)
+                return await self._sub._next_msg(timeout, connection_lost)
             except asyncio.CancelledError:
                 task = asyncio.current_task()
-                if not interrupted or (hasattr(task, "cancelling") and task.cancelling()):
+                if not connection_lost.done() or (hasattr(task, "cancelling") and task.cancelling()):
                     # Cancelled by the caller, not by the disconnect.
                     raise
                 raise FetchDisconnectedError
-            finally:
-                connection_lost.remove_done_callback(interrupt)
 
         async def fetch(
             self,
@@ -1172,6 +1171,8 @@ class JetStreamContext(JetStreamManager):
 
             :param batch: Number of messages to fetch from server.
             :param timeout: Max duration of the fetch request before it expires.
+                A timed fetch can return a partial batch as soon as the stream
+                has no more messages available.
             :param heartbeat: Idle Heartbeat interval in seconds for the fetch request.
             :param min_pending: Only deliver when the consumer has at least this many
                 pending messages. Requires ``PriorityPolicy.OVERFLOW``.
@@ -1351,7 +1352,7 @@ class JetStreamContext(JetStreamManager):
             # Fetch as many as needed from the internal pending queue.
             msg: Optional[Msg]
 
-            while not queue.empty():
+            while needed > 0 and not queue.empty():
                 try:
                     msg = queue.get_nowait()
                     queue.task_done()
@@ -1366,20 +1367,17 @@ class JetStreamContext(JetStreamManager):
                 except Exception:
                     pass
 
+            if needed == 0:
+                return msgs
+
             # First request: Use no_wait to synchronously get as many available
             # based on the batch size until server sends 'No Messages' status msg.
-            # Omit `expires` when the drain step already found messages: NATS
-            # server ignores no_wait when expires is present, treating the probe
-            # as a lingering pull and blocking for the full expires duration.
-            # Without expires the server honors no_wait immediately, so Phase 3
-            # returns quickly with any additional server-side messages or a 404,
-            # and the existing `if len(msgs) > 0` guard returns the collected
-            # messages without delay. When the drain step found nothing expires
-            # is still included to preserve the intended behaviour.
+            # An expiration makes the server treat this as a lingering pull,
+            # even with no_wait. Keep the probe immediate so it cannot outlive
+            # this fetch; only the second request should wait for new messages.
+            # Heartbeats also require an expiration, so omit them from the probe.
             next_req = self._build_next_req(
                 needed,
-                expires=expires if not msgs else None,
-                heartbeat=heartbeat,
                 no_wait=True,
                 min_pending=min_pending,
                 min_ack_pending=min_ack_pending,
@@ -1474,10 +1472,18 @@ class JetStreamContext(JetStreamManager):
                         raise nats.errors.TimeoutError
                 else:
                     remaining_expires = expires
+                remaining_heartbeat = heartbeat
+                if heartbeat and remaining_expires is not None:
+                    # The server requires at least two heartbeat intervals
+                    # within the request's expiration, including after a retry.
+                    remaining_heartbeat = min(heartbeat, remaining_expires / 2_000_000_000)
                 next_req = self._build_next_req(
                     needed,
                     expires=remaining_expires,
-                    heartbeat=heartbeat,
+                    heartbeat=remaining_heartbeat,
+                    # With an expiration, no_wait waits for the first delivery
+                    # and then ends the partial batch when the stream is empty.
+                    no_wait=remaining_expires is not None,
                     min_pending=min_pending,
                     min_ack_pending=min_ack_pending,
                     priority=priority,
@@ -1726,8 +1732,8 @@ class JetStreamContext(JetStreamManager):
         """
         if config is None:
             config = api.ObjectStoreConfig(bucket=bucket)
-        else:
-            config.bucket = bucket
+        elif bucket is not None:
+            config = config.evolve(bucket=bucket)
         config = config.evolve(**params)
 
         if VALID_BUCKET_RE.match(config.bucket) is None:

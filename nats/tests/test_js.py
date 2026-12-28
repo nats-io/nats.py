@@ -16,6 +16,7 @@ from hashlib import sha256
 from unittest import mock
 
 import nats.js.api
+import nats.js.kv
 import pytest
 from nats.aio.client import Client as NATS
 from nats.aio.errors import *
@@ -34,6 +35,10 @@ except ImportError:
 
 
 class APIDataClassTest(unittest.TestCase):
+    def test_expected_last_subject_sequence_subject(self):
+        header = nats.js.api.Header.EXPECTED_LAST_SUBJECT_SEQUENCE_SUBJECT
+        assert header.value == "Nats-Expected-Last-Subject-Sequence-Subject"
+
     def test_api_stats_level_present(self):
         """APIStats parses level field from server response."""
         resp = {"total": 5, "errors": 1, "level": 1}
@@ -99,6 +104,15 @@ class APIDataClassTest(unittest.TestCase):
         d = cfg.as_dict()
         assert "limit_marker_ttl" not in d
 
+    def test_bucket_config_ttl_round_trip(self):
+        for config_class in (nats.js.api.KeyValueConfig, nats.js.api.ObjectStoreConfig):
+            with self.subTest(config_class=config_class):
+                config = config_class(bucket="TEST", ttl=1.5)
+                data = config.as_dict()
+                assert data["ttl"] == 1500000000
+                restored = config_class.from_response(data)
+                assert restored.ttl == 1.5
+
     def test_key_value_config_metadata(self):
         for metadata in (None, {}, {"owner": "example", "environment": "test"}):
             with self.subTest(metadata=metadata):
@@ -116,6 +130,32 @@ class APIDataClassTest(unittest.TestCase):
         updated = config.evolve(metadata={"owner": "updated"})
         assert updated.metadata == {"owner": "updated"}
         assert config.metadata == {"owner": "original"}
+
+    def test_parse_utc_iso_accepts_rfc3339_variants(self):
+        utc = datetime.timezone.utc
+        cases = {
+            "2026-08-28T05:27:00Z": datetime.datetime(2026, 8, 28, 5, 27, tzinfo=utc),
+            "2026-08-28T05:27:00.123": datetime.datetime(2026, 8, 28, 5, 27, 0, 123000, tzinfo=utc),
+            "2026-08-28T05:27:00.123-05:00": datetime.datetime(2026, 8, 28, 10, 27, 0, 123000, tzinfo=utc),
+            "2026-08-28T05:27:00.123456789+00:00": datetime.datetime(2026, 8, 28, 5, 27, 0, 123456, tzinfo=utc),
+            "2026-08-28T05:27:00.123456789Z": datetime.datetime(2026, 8, 28, 5, 27, 0, 123456, tzinfo=utc),
+            "2026-08-28T05:27:00+02:00": datetime.datetime(2026, 8, 28, 3, 27, tzinfo=utc),
+        }
+        for time_string, expected in cases.items():
+            with self.subTest(time_string=time_string):
+                parsed = nats.js.api.Base._parse_utc_iso(time_string)
+                assert parsed == expected
+                assert parsed.tzinfo is utc
+                # Formatting the parsed value must parse back to the same instant.
+                assert nats.js.api.Base._parse_utc_iso(nats.js.api.Base._to_utc_iso(parsed)) == expected
+
+    def test_consumer_config_opt_start_time_with_negative_offset(self):
+        config = nats.js.api.ConsumerConfig.from_response({"opt_start_time": "2026-08-28T05:27:00.123-05:00"})
+        assert config.opt_start_time == datetime.datetime(2026, 8, 28, 10, 27, 0, 123000, tzinfo=datetime.timezone.utc)
+
+    def test_cluster_info_leader_since_without_fraction(self):
+        info = nats.js.api.ClusterInfo.from_response({"leader": "peer-a", "leader_since": "2026-08-28T05:27:00Z"})
+        assert info.leader_since == datetime.datetime(2026, 8, 28, 5, 27, tzinfo=datetime.timezone.utc)
 
 
 class CallbackTest(unittest.TestCase):
@@ -369,7 +409,95 @@ class PublishTest(SingleJetStreamServerTestCase):
         await nc.close()
 
 
+@pytest.mark.asyncio
+async def test_fetch_probe_does_not_linger():
+    nc = NATS()
+    nc.publish = mock.AsyncMock()
+    js = nc.jetstream()
+    subscription = mock.Mock()
+    subscription._pending_queue = asyncio.Queue()
+    subscription._pending_size = 0
+    subscription._next_msg = mock.AsyncMock(
+        side_effect=[
+            Msg(nc, headers={nats.js.api.Header.STATUS: nats.js.api.StatusCode.NO_MESSAGES}),
+            Msg(nc, data=b"one"),
+            Msg(nc, data=b"two"),
+        ]
+    )
+    sub = js.PullSubscription(js, subscription, "STREAM", "CONSUMER", b"inbox")
+
+    msgs = await sub.fetch(2, timeout=1, heartbeat=0.1)
+
+    assert [msg.data for msg in msgs] == [b"one", b"two"]
+    probe = json.loads(nc.publish.call_args_list[0].args[1])
+    assert probe == {"batch": 2, "no_wait": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [0.05, 0.4])
+async def test_fetch_lingering_heartbeat_fits_remaining_deadline(heartbeat):
+    nc = NATS()
+    nc.publish = mock.AsyncMock()
+    js = nc.jetstream()
+    subscription = mock.Mock()
+    subscription._pending_queue = asyncio.Queue()
+    subscription._pending_size = 0
+    subscription._next_msg = mock.AsyncMock(
+        side_effect=[
+            Msg(nc, headers={nats.js.api.Header.STATUS: nats.js.api.StatusCode.NO_MESSAGES}),
+            Msg(nc, data=b"one"),
+            Msg(nc, data=b"two"),
+        ]
+    )
+    sub = js.PullSubscription(js, subscription, "STREAM", "CONSUMER", b"inbox")
+
+    with mock.patch.object(type(js), "_time_until", return_value=0.25):
+        msgs = await sub.fetch(2, timeout=1, heartbeat=heartbeat)
+
+    assert [msg.data for msg in msgs] == [b"one", b"two"]
+    request = json.loads(nc.publish.call_args_list[1].args[1])
+    assert request["expires"] == 249_900_000
+    assert 0 < request["idle_heartbeat"] * 2 <= request["expires"]
+    if heartbeat == 0.05:
+        assert request["idle_heartbeat"] == 50_000_000
+
+
 class PullSubscribeTest(SingleJetStreamServerTestCase):
+    @async_test
+    async def test_pull_consumer_request_limits(self):
+        nc = NATS()
+        await nc.connect("nats://127.0.0.1:4222")
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="REQUEST_LIMITS", subjects=["request.limits"])
+            sub = await js.pull_subscribe(
+                "request.limits",
+                "worker",
+                config=nats.js.api.ConsumerConfig(max_batch=2, max_expires=1.5, max_bytes=1024),
+            )
+            info = await js.consumer_info("REQUEST_LIMITS", "worker")
+            assert info.config.max_batch == 2
+            assert info.config.max_expires == 1.5
+            assert info.config.max_bytes == 1024
+
+            for request, description in (
+                ({"batch": 3, "expires": 1_000_000_000}, "Exceeded MaxRequestBatch"),
+                ({"batch": 1, "expires": 2_000_000_000}, "Exceeded MaxRequestExpires"),
+                ({"batch": 1, "expires": 1_000_000_000, "max_bytes": 2048}, "Exceeded MaxRequestMaxBytes"),
+            ):
+                response = await nc.request(
+                    "$JS.API.CONSUMER.MSG.NEXT.REQUEST_LIMITS.worker", json.dumps(request).encode(), timeout=1
+                )
+                assert response.headers["Status"] == "409"
+                assert response.headers["Description"].startswith(description)
+
+            await js.publish("request.limits", b"within limits")
+            messages = await sub.fetch(batch=1, timeout=1)
+            assert [message.data for message in messages] == [b"within limits"]
+            await messages[0].ack_sync()
+        finally:
+            await nc.close()
+
     @async_test
     async def test_pull_subscribe_uses_config_name(self):
         nc = await nats.connect()
@@ -1585,6 +1713,53 @@ class PullSubscribeTest(SingleJetStreamServerTestCase):
             await msg.ack()
 
         await nc.close()
+
+    @async_long_test
+    async def test_fetch_limits_pending_queue_to_batch(self):
+        for queued, stale_status in ((2, False), (3, False), (3, True)):
+            with self.subTest(queued=queued, stale_status=stale_status):
+                nc = NATS()
+                await nc.connect()
+                try:
+                    js = nc.jetstream()
+                    stream = f"FETCH_LIMIT_{queued}_{int(stale_status)}"
+                    await js.add_stream(name=stream, subjects=[stream])
+                    sub = await js.pull_subscribe(
+                        stream, "batch-limit", stream=stream, config=nats.js.api.ConsumerConfig(max_deliver=1)
+                    )
+                    if stale_status:
+                        await nc.publish(sub._nms, json.dumps({"batch": 1, "no_wait": True}).encode(), sub._deliver)
+                        await nc.flush()
+                        for _ in range(100):
+                            if sub._sub.pending_msgs == 1:
+                                break
+                            await asyncio.sleep(0.01)
+                        self.assertEqual(sub._sub.pending_msgs, 1)
+
+                    for payload in (b"first", b"second", b"third"):
+                        await js.publish(stream, payload)
+                    await nc.publish(sub._nms, json.dumps({"batch": queued, "no_wait": True}).encode(), sub._deliver)
+                    await nc.flush()
+                    for _ in range(100):
+                        if sub._sub.pending_msgs == queued + int(stale_status):
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(sub._sub.pending_msgs, queued + int(stale_status))
+
+                    with mock.patch.object(nc, "publish", wraps=nc.publish) as publish:
+                        msgs = await sub.fetch(batch=2, timeout=1)
+                    self.assertEqual([msg.data for msg in msgs], [b"first", b"second"])
+                    publish.assert_not_called()
+                    self.assertEqual(sub._sub.pending_msgs, queued - 2)
+                    self.assertEqual(sub._sub.pending_bytes, len(b"third") if queued == 3 else 0)
+                    for msg in msgs:
+                        await msg.ack()
+
+                    msgs = await sub.fetch(batch=1, timeout=1)
+                    self.assertEqual([msg.data for msg in msgs], [b"third"])
+                    await msgs[0].ack()
+                finally:
+                    await nc.close()
 
     @async_long_test
     async def test_subscribe_filter_subjects(self):
@@ -2970,6 +3145,91 @@ class AckPolicyTest(SingleJetStreamServerTestCase):
         assert received
 
 
+class AckNonJSMessageTest(unittest.IsolatedAsyncioTestCase):
+    # Subject without domain: $JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<tm>.<pending>
+    V1_REPLY = "$JS.ACK.stream.consumer.1.2.2.1662856107340506000.20"
+    # Subject with domain: $JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<delivered>.
+    #   <sseq>.<cseq>.<tm>.<pending>.<a token with a random value>
+    V2_REPLY = "$JS.ACK.foo_domain.bar_account.stream.consumer.1.2.2.1662856107340506000.20.123456"
+
+    ACK_METHODS = ("ack", "ack_sync", "nak", "in_progress", "term")
+
+    @staticmethod
+    def _mock_client():
+        nc = mock.Mock()
+        nc.publish = mock.AsyncMock()
+        nc.request = mock.AsyncMock()
+        return nc
+
+    async def test_ack_methods_raise_when_reply_is_not_a_js_ack_subject(self):
+        replies = (
+            None,
+            "",
+            "_INBOX.7YqKp3Lm",
+            "reply.to.me",
+            "$JS.ACK.too.few.tokens",
+            "$JS.API.CONSUMER.MSG.NEXT.stream.consumer.1",
+            "$JS.FC.stream.consumer.1",
+        )
+        for reply in replies:
+            for name in self.ACK_METHODS:
+                with self.subTest(reply=reply, method=name):
+                    nc = self._mock_client()
+                    msg = Msg(nc, reply=reply)
+                    with self.assertRaises(NotJSMessageError):
+                        await getattr(msg, name)()
+                    nc.publish.assert_not_awaited()
+                    nc.request.assert_not_awaited()
+                    self.assertFalse(msg.is_acked)
+
+    async def test_ack_methods_still_work_on_js_ack_subject(self):
+        for reply in (self.V1_REPLY, self.V2_REPLY):
+            expected = {
+                "ack": ("publish", (reply,), {}),
+                "ack_sync": ("request", (reply,), {"timeout": 1.0}),
+                "nak": ("publish", (reply, b"-NAK"), {}),
+                "in_progress": ("publish", (reply, b"+WPI"), {}),
+                "term": ("publish", (reply, b"+TERM"), {}),
+            }
+            for name, (api, args, kwargs) in expected.items():
+                with self.subTest(reply=reply, method=name):
+                    nc = self._mock_client()
+                    msg = Msg(nc, reply=reply)
+                    await getattr(msg, name)()
+                    getattr(nc, api).assert_awaited_once_with(*args, **kwargs)
+                    self.assertEqual(msg.is_acked, name != "in_progress")
+
+
+class AckNonJSMessageServerTest(SingleServerTestCase):
+    @async_test
+    async def test_ack_methods_on_core_request_reply_message(self):
+        nc = await nats.connect()
+        errors = []
+        done = asyncio.Event()
+
+        async def responder(msg):
+            assert msg.reply.startswith("_INBOX.")
+            for ack in (msg.ack, msg.ack_sync, msg.nak, msg.in_progress, msg.term):
+                try:
+                    await ack()
+                except NotJSMessageError as e:
+                    errors.append(e)
+            self.assertFalse(msg.is_acked)
+            done.set()
+
+        await nc.subscribe("service", cb=responder)
+        await nc.flush()
+
+        # Nothing is published to the requester's inbox, so the request can only time out.
+        with self.assertRaises(nats.errors.TimeoutError):
+            await nc.request("service", b"ping", timeout=1)
+        await asyncio.wait_for(done.wait(), timeout=1)
+
+        self.assertEqual(len(errors), 5)
+
+        await nc.close()
+
+
 class AckV2Test(SingleJetStreamServerAckV2TestCase):
     @async_test
     async def test_ordered_consumer(self):
@@ -3157,7 +3417,103 @@ async def test_ordered_subscribe_bind_rejects_durable_and_queue_before_side_effe
     assert vars(config) == original_config
 
 
+@pytest.mark.parametrize(
+    "policy,start_seq,start_time",
+    [
+        (nats.js.api.DeliverPolicy.ALL, None, None),
+        (nats.js.api.DeliverPolicy.LAST, None, None),
+        (nats.js.api.DeliverPolicy.NEW, None, None),
+        (nats.js.api.DeliverPolicy.LAST_PER_SUBJECT, None, None),
+        (nats.js.api.DeliverPolicy.BY_START_SEQUENCE, 42, None),
+        (nats.js.api.DeliverPolicy.BY_START_TIME, None, datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
+    ],
+)
+async def test_ordered_consumer_reset_preserves_initial_policy(policy, start_seq, start_time):
+    nc = NATS()
+    js = nc.jetstream()
+    sub = mock.Mock(_id=1)
+    psub = mock.Mock(_id=1)
+    config = nats.js.api.ConsumerConfig(
+        deliver_subject="original",
+        deliver_policy=policy,
+        opt_start_seq=start_seq,
+        opt_start_time=start_time,
+    )
+    jsi = js._JSI(js, nc, "TEST", True, psub, sub, config)
+    nc._subs[1] = sub
+    nc._sid = 1
+    recreated = asyncio.Event()
+
+    async def recreate():
+        recreated.set()
+
+    with mock.patch.multiple(nc, _send_unsubscribe=mock.AsyncMock(), _send_subscribe=mock.AsyncMock()):
+        with mock.patch.object(jsi, "recreate_consumer", new=recreate):
+            # Repeated resets before the first accepted message must not lose the policy.
+            for _ in range(2):
+                recreated.clear()
+                assert await jsi.reset_ordered_consumer(1)
+                await asyncio.wait_for(recreated.wait(), timeout=1)
+                assert config.deliver_subject != "original"
+                assert config.deliver_policy == policy
+                assert config.opt_start_seq == start_seq
+                assert config.opt_start_time == start_time
+
+            jsi._sseq = 50
+            recreated.clear()
+            assert await jsi.reset_ordered_consumer(51)
+            await asyncio.wait_for(recreated.wait(), timeout=1)
+            assert config.deliver_policy == nats.js.api.DeliverPolicy.BY_START_SEQUENCE
+            assert config.opt_start_seq == 51
+            assert config.opt_start_time is None
+
+
 class OrderedConsumerTest(SingleJetStreamServerTestCase):
+    @async_test
+    async def test_ordered_consumer_initial_policy_after_first_message_loss(self):
+        errors = []
+
+        async def error_handler(error):
+            errors.append(error)
+
+        nc = await nats.connect(error_cb=error_handler)
+        try:
+            js = nc.jetstream()
+            await js.add_stream(name="INITIAL_POLICY", subjects=["initial.*"], storage="memory")
+            for i in range(5):
+                await js.publish("initial.a", f"a-{i}".encode())
+                await js.publish("initial.b", f"b-{i}".encode())
+
+            original_build_message = nc._build_message
+            dropped = []
+
+            def drop_first_message(sid, subject, reply, data, headers):
+                if subject.startswith(b"initial.") and not dropped:
+                    dropped.append(data)
+                    return None
+                return original_build_message(sid, subject, reply, data, headers)
+
+            with mock.patch.object(nc, "_build_message", new=drop_first_message):
+                sub = await js.subscribe(
+                    "initial.*",
+                    ordered_consumer=True,
+                    deliver_policy=nats.js.api.DeliverPolicy.LAST_PER_SUBJECT,
+                    idle_heartbeat=0.3,
+                )
+                for expected in (b"a-4", b"b-4"):
+                    msg = await sub.next_msg(timeout=1)
+                    assert msg.data == expected
+
+                assert dropped == [b"a-4"]
+                with pytest.raises(nats.errors.TimeoutError):
+                    await sub.next_msg(timeout=0.1)
+
+                await js.publish("initial.a", b"new")
+                assert (await sub.next_msg(timeout=1)).data == b"new"
+                assert errors == []
+        finally:
+            await nc.close()
+
     @async_test
     async def test_ordered_consumer_reset_preserves_next_sequence(self):
         errors = []
@@ -4150,6 +4506,10 @@ class KVTest(SingleJetStreamServerTestCase):
         msg = await js.get_msg("KV_TEST", seq=4, next=True, subject="$KV.TEST.C", direct=True)
         assert msg.data == b"33"
 
+        # next by subject without a sequence starts from the beginning
+        msg = await js.get_msg("KV_TEST", next=True, subject="$KV.TEST.C", direct=True)
+        assert msg.data == b"3"
+
         await nc.close()
 
     @async_test
@@ -4920,6 +5280,45 @@ class KVTest(SingleJetStreamServerTestCase):
         await nc.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        ({"Nats-Marker-Reason": "MaxAge"}, "PURGE"),
+        ({"Nats-Marker-Reason": "Purge"}, "PURGE"),
+        ({"Nats-Marker-Reason": "Remove"}, "DEL"),
+        ({"KV-Operation": "DEL", "Nats-Marker-Reason": "Purge"}, "DEL"),
+        ({"KV-Operation": "PURGE", "Nats-Marker-Reason": "Remove"}, "PURGE"),
+        (None, None),
+    ],
+)
+async def test_kv_marker_get_and_watch_agree(headers, expected):
+    js = mock.Mock(_prefix=nats.js.api.DEFAULT_PREFIX)
+    msg = mock.Mock(subject="$KV.TEST.key", data=b"value", seq=1, headers=headers, header=headers)
+    msg.metadata.num_pending = 0
+    js.get_msg = mock.AsyncMock(return_value=msg)
+    sub = mock.Mock(delivered=0, unsubscribe=mock.AsyncMock())
+    sub.consumer_info = mock.AsyncMock(return_value=mock.Mock(num_pending=1))
+    js.subscribe = mock.AsyncMock(return_value=sub)
+    kv = nats.js.kv.KeyValue("TEST", "KV_TEST", "$KV.TEST.", js, direct=False)
+
+    if expected is None:
+        assert (await kv.get("key")).value == b"value"
+    else:
+        with pytest.raises(nats.js.errors.KeyNotFoundError) as exc:
+            await kv.get("key")
+        assert exc.value.op == expected
+
+    watcher = await kv.watch("key")
+    try:
+        deliver = js.subscribe.call_args.kwargs["cb"]
+        await deliver(msg)
+        assert (await watcher.updates(timeout=1)).operation == expected
+        assert await watcher.updates(timeout=1) is None
+    finally:
+        await watcher.stop()
+
+
 class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
     @async_test
     async def test_kv_limit_marker_ttl_roundtrip(self):
@@ -4936,6 +5335,37 @@ class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
 
         stream_info = await js.stream_info("KV_TEST_MARKER_ROUNDTRIP")
         assert stream_info.config.subject_delete_marker_ttl == 60.0
+
+        await nc.close()
+
+    @async_long_test
+    async def test_kv_get_and_create_after_expiry(self):
+        """An expired key is not found, and can be created again, while its marker remains."""
+        nc = await nats.connect()
+        server_version = nc.connected_server_version
+        if (server_version.major, server_version.minor) < (2, 11):
+            await nc.close()
+            pytest.skip("limit_marker_ttl requires nats-server v2.11.0 or later")
+
+        js = nc.jetstream()
+        for direct in (False, True):
+            with self.subTest(direct=direct):
+                kv = await js.create_key_value(bucket=f"TEST_EXPIRED_{direct}", limit_marker_ttl=60.0, direct=direct)
+                watcher = await kv.watch("lock")
+                await kv.create("lock", b"first", msg_ttl=1.0)
+
+                marker = None
+                while marker is None or marker.operation != "PURGE":
+                    marker = await watcher.updates(timeout=10)
+                await watcher.stop()
+
+                with pytest.raises(KeyNotFoundError):
+                    await kv.get("lock")
+
+                revision = await kv.create("lock", b"second")
+                assert revision == marker.revision + 1
+                entry = await kv.get("lock")
+                assert entry.value == b"second"
 
         await nc.close()
 
@@ -5013,6 +5443,74 @@ class KVLimitMarkerTTLTest(SingleJetStreamServerTestCase):
         await nc.close()
 
 
+@pytest.mark.parametrize("link_depth", [0, 1, 2])
+@pytest.mark.parametrize("output", ["memory", "binary", "text"])
+async def test_object_get_preserves_link_destination(link_depth, output):
+    from nats.js.object_store import ObjectStore
+
+    chunks = [b"\x00first", b"\xfflast"]
+    payload = b"".join(chunks)
+    js = mock.Mock()
+    stores = {f"bucket{i}": ObjectStore(f"bucket{i}", f"OBJ_bucket{i}", js) for i in range(link_depth + 1)}
+    infos = {
+        "OBJ_bucket0": api.ObjectInfo(
+            name="file",
+            bucket="bucket0",
+            nuid="data",
+            size=len(payload),
+            chunks=len(chunks),
+            digest="SHA-256=" + base64.urlsafe_b64encode(sha256(payload).digest()).decode(),
+        )
+    }
+    for i in range(1, link_depth + 1):
+        infos[f"OBJ_bucket{i}"] = api.ObjectInfo(
+            name="file",
+            bucket=f"bucket{i}",
+            nuid=f"link{i}",
+            size=0,
+            options=api.ObjectMetaOptions(link=api.ObjectLink(bucket=f"bucket{i - 1}", name="file")),
+        )
+
+    js.object_store = mock.AsyncMock(side_effect=stores.__getitem__)
+    js.get_last_msg = mock.AsyncMock(
+        side_effect=lambda stream, subject: api.RawStreamMsg(data=json.dumps(infos[stream].as_dict()).encode())
+    )
+
+    async def messages():
+        for i, chunk in enumerate(chunks, 1):
+            yield Msg(
+                _client=None,
+                data=chunk,
+                reply=f"$JS.ACK.OBJ_bucket0.consumer.1.{i}.{i}.1000000000.{len(chunks) - i}",
+            )
+
+    sub = mock.Mock(_message_iterator=messages(), unsubscribe=mock.AsyncMock())
+    js.subscribe = mock.AsyncMock(return_value=sub)
+
+    with io.BytesIO() as destination:
+        writer = None
+        if output == "binary":
+            writer = destination
+        elif output == "text":
+            writer = io.TextIOWrapper(destination, encoding="utf-8")
+        try:
+            result = await stores[f"bucket{link_depth}"].get("file", writeinto=writer)
+            if writer is None:
+                assert result.data == payload
+            else:
+                assert destination.getvalue() == payload
+                assert result.data == b""
+            assert result.info.name == "file"
+            assert result.info.bucket == "bucket0"
+            js.subscribe.assert_awaited_once_with(
+                subject="$O.bucket0.C.data", stream="OBJ_bucket0", ordered_consumer=True
+            )
+            sub.unsubscribe.assert_awaited_once_with()
+        finally:
+            if output == "text":
+                writer.detach()
+
+
 class ObjectStoreTest(SingleJetStreamServerTestCase):
     @async_test
     async def test_object_basics(self):
@@ -5027,6 +5525,16 @@ class ObjectStoreTest(SingleJetStreamServerTestCase):
 
         with pytest.raises(nats.js.errors.InvalidBucketNameError):
             await js.create_object_store(bucket="notok!")
+
+        # The bucket name can come from the config, or override it.
+        config = nats.js.api.ObjectStoreConfig(bucket="CONFIG", description="from config")
+        obs = await js.create_object_store(config=config)
+        assert obs._stream == "OBJ_CONFIG"
+        assert (await obs.status()).description == "from config"
+        obs = await js.create_object_store("OVERRIDE", config=config)
+        assert obs._stream == "OBJ_OVERRIDE"
+        assert config.bucket == "CONFIG"
+
         obs = await js.create_object_store(bucket="OBJS", description="testing")
         assert obs._name == "OBJS"
         assert obs._stream == "OBJ_OBJS"
@@ -5140,6 +5648,26 @@ class ObjectStoreTest(SingleJetStreamServerTestCase):
             await js.object_store(bucket=bucketname)
 
         await nc.close()
+
+    @async_test
+    async def test_object_put_default_chunk_size(self):
+        from nats.js.object_store import OBJ_DEFAULT_CHUNK_SIZE
+
+        nc = await nats.connect()
+        try:
+            store = await nc.jetstream().create_object_store(bucket="OBJS")
+            payload = b"x" * (OBJ_DEFAULT_CHUNK_SIZE + 1)
+            for size in (None, 0):
+                with self.subTest(max_chunk_size=size):
+                    meta = nats.js.api.ObjectMeta(options=nats.js.api.ObjectMetaOptions(max_chunk_size=size))
+                    info = await store.put("file", payload, meta=meta)
+                    assert info.size == len(payload)
+                    assert info.chunks == 2
+                    result = await store.get("file")
+                    assert result.info.options.max_chunk_size == OBJ_DEFAULT_CHUNK_SIZE
+                    assert result.data == payload
+        finally:
+            await nc.close()
 
     @async_test
     async def test_object_big_files(self):

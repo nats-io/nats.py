@@ -280,6 +280,29 @@ async def test_unserializable_stats_data_keeps_control_loop_alive(client: Client
     assert json.loads(response.data)["type"] == PING_RESPONSE_TYPE
 
 
+async def test_request_is_counted_when_handler_returns(client: Client) -> None:
+    received = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def handler(request: Request) -> None:
+        received.set()
+        await proceed.wait()
+        await request.respond(request.data)
+
+    async with add_service(client, name="svc", version="0.1.0") as service:
+        await service.add_endpoint("slow", handler)
+        response = asyncio.create_task(client.request("slow", b"x", timeout=5.0))
+        await asyncio.wait_for(received.wait(), timeout=5.0)
+        in_flight = service.stats().endpoints[0]
+        proceed.set()
+        await response
+
+        assert in_flight.num_requests == 0
+        stats = service.stats().endpoints[0]
+        assert stats.num_requests == 1
+        assert stats.processing_time > 0
+
+
 async def test_reset_clears_stats(client: Client) -> None:
     async with add_service(client, name="svc", version="0.1.0") as service:
         await service.add_endpoint("echo", _echo)

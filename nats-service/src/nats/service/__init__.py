@@ -287,7 +287,6 @@ class _Endpoint:
 
     async def _handle(self, message: Message) -> None:
         request = Request(message, self._service._client)
-        self.num_requests += 1
         start = time.perf_counter_ns()
         try:
             await self.handler(request)
@@ -314,6 +313,7 @@ class _Endpoint:
                 self.num_errors += 1
                 self.last_error = request._error
         finally:
+            self.num_requests += 1
             self.processing_time += time.perf_counter_ns() - start
 
     async def _stop(self) -> None:

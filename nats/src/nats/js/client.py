@@ -394,6 +394,7 @@ class JetStreamContext(JetStreamManager):
                 should_create = True
 
         if consumer_info is not None:
+            self._check_consumer_binding(consumer_info.config, subject, pull=False)
             config = consumer_info.config
             # At this point, we know the user wants push mode, and the JS consumer is
             # really push mode.
@@ -481,6 +482,15 @@ class JetStreamContext(JetStreamManager):
             pending_msgs_limit=pending_msgs_limit,
             pending_bytes_limit=pending_bytes_limit,
         )
+
+    @staticmethod
+    def _check_consumer_binding(config: api.ConsumerConfig, subject: str, *, pull: bool) -> None:
+        if config.filter_subject and subject != config.filter_subject:
+            raise nats.js.errors.Error(f"subject {subject!r} does not match consumer filter {config.filter_subject!r}")
+        if pull and config.deliver_subject:
+            raise nats.js.errors.Error("cannot create a pull subscription for a push consumer")
+        if not pull and not config.deliver_subject:
+            raise nats.js.errors.Error("cannot create a push subscription for a pull consumer")
 
     async def subscribe_bind(
         self,
@@ -604,7 +614,8 @@ class JetStreamContext(JetStreamManager):
         should_create = True
         try:
             if durable:
-                await self._jsm.consumer_info(stream, durable)
+                info = await self._jsm.consumer_info(stream, durable)
+                self._check_consumer_binding(info.config, subject, pull=True)
                 should_create = False
         except nats.js.errors.NotFoundError:
             pass

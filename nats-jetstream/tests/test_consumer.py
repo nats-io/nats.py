@@ -3,7 +3,8 @@
 import asyncio
 
 import pytest
-from nats.jetstream import JetStream
+from nats.client import Client
+from nats.jetstream import ConsumerNotFoundError, JetStream
 
 
 @pytest.mark.asyncio
@@ -244,6 +245,77 @@ async def test_consumer_next(jetstream: JetStream):
     # Attempt to fetch another message with a short timeout
     with pytest.raises(asyncio.TimeoutError):
         await consumer.next(max_wait=0.5)
+
+
+@pytest.mark.asyncio
+async def test_consumer_next_releases_reply_subscription(jetstream: JetStream, client: Client):
+    stream = await jetstream.create_stream(name="test_next_cleanup", subjects=["NEXT_CLEANUP"])
+    consumer = await stream.create_consumer(name="next_cleanup", ack_policy="explicit")
+    subscriptions = set(client._subscriptions)
+
+    for i in range(3):
+        await jetstream.publish("NEXT_CLEANUP", str(i).encode())
+        msg = await consumer.next(max_wait=1)
+        assert msg.data == str(i).encode()
+        assert set(client._subscriptions) == subscriptions
+        # The acknowledgement uses the message's reply, not the fetch inbox.
+        await msg.double_ack()
+
+    assert (await jetstream.get_consumer_info(stream.name, consumer.name)).num_ack_pending == 0
+
+
+@pytest.mark.asyncio
+async def test_consumer_fetch_releases_inbox_when_unsubscribe_fails(jetstream: JetStream, client: Client, monkeypatch):
+    stream = await jetstream.create_stream(name="cleanup_failure", subjects=["cleanup"])
+    consumer = await stream.create_consumer(name="fetch", ack_policy="explicit")
+    await jetstream.publish("cleanup", b"final")
+    subscriptions = set(client._subscriptions)
+    batch = await consumer.fetch(max_messages=1, max_wait=1)
+    write = client._connection.write
+
+    async def fail_unsubscribe(data: bytes):
+        if data.startswith(b"UNSUB "):
+            raise ConnectionError("UNSUB write failed")
+        await write(data)
+
+    with monkeypatch.context() as transport:
+        transport.setattr(client._connection, "write", fail_unsubscribe)
+        msg = await anext(batch)
+    assert msg.data == b"final"
+    assert set(client._subscriptions) == subscriptions
+    assert await anext(batch, None) is None
+    await msg.double_ack()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nowait", [False, True])
+async def test_consumer_fetch_releases_inbox_on_last_message(jetstream: JetStream, client: Client, nowait: bool):
+    stream = await jetstream.create_stream(name="test_fetch_cleanup", subjects=["FETCH_CLEANUP"])
+    consumer = await stream.create_consumer(name="fetch_cleanup", ack_policy="explicit")
+    for i in range(3):
+        await jetstream.publish("FETCH_CLEANUP", str(i).encode())
+
+    subscriptions = set(client._subscriptions)
+    if nowait:
+        batch = await consumer.fetch_nowait(max_messages=3)
+    else:
+        batch = await consumer.fetch(max_messages=3, max_wait=1)
+
+    for i in range(3):
+        msg = await anext(batch)
+        assert msg.data == str(i).encode()
+        if i < 2:
+            assert len(client._subscriptions) == len(subscriptions) + 1
+        else:
+            assert set(client._subscriptions) == subscriptions
+        await msg.double_ack()
+
+    for _ in range(2):
+        with pytest.raises(StopAsyncIteration):
+            await anext(batch)
+    assert batch.error is None
+    assert set(client._subscriptions) == subscriptions
+    assert (await jetstream.get_consumer_info(stream.name, consumer.name)).num_ack_pending == 0
 
 
 @pytest.mark.asyncio
@@ -1247,3 +1319,34 @@ async def test_consumer_reset_below_start_seq_rejected(jetstream: JetStream):
 
     with pytest.raises(ConsumerInvalidResetError):
         await stream.reset_consumer("pinned", seq=1)
+
+
+@pytest.mark.asyncio
+async def test_consumer_get_info_refreshes_from_server(jetstream: JetStream):
+    """Test that get_info returns the current state and updates the cached info."""
+    stream = await jetstream.create_stream(name="test_get_info", subjects=["INFO.*"])
+    consumer = await stream.create_consumer(name="info_consumer", durable_name="info_consumer", ack_policy="explicit")
+    for i in range(3):
+        await jetstream.publish(f"INFO.{i}", b"data")
+
+    assert consumer.info.num_pending == 0
+    assert (await consumer.get_info()).num_pending == 3
+    assert consumer.info.num_pending == 3
+
+    async for _ in await consumer.fetch(max_messages=2, max_wait=1.0):
+        pass
+
+    info = await consumer.get_info()
+    assert info.num_pending == 1
+    assert info.num_ack_pending == 2
+
+
+@pytest.mark.asyncio
+async def test_consumer_get_info_after_delete(jetstream: JetStream):
+    """Test that get_info reports a consumer that no longer exists."""
+    stream = await jetstream.create_stream(name="test_get_info_deleted", subjects=["GONE.*"])
+    consumer = await stream.create_consumer(name="gone_consumer", durable_name="gone_consumer")
+    await stream.delete_consumer("gone_consumer")
+
+    with pytest.raises(ConsumerNotFoundError):
+        await consumer.get_info()

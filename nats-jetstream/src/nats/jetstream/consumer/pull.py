@@ -209,6 +209,12 @@ class PullMessageBatch(MessageBatch):
                 )
 
                 self._pending_messages -= 1
+                if self._pending_messages == 0:
+                    # next() returns this message without advancing the batch again.
+                    # A failed unsubscribe must not cost the caller the message.
+                    self._terminated = True
+                    with contextlib.suppress(Exception):
+                        await self._subscription.unsubscribe()
                 return js_msg
         except (StopAsyncIteration, asyncio.TimeoutError):
             if not self._terminated:
@@ -545,7 +551,8 @@ class PullConsumer(Consumer):
         return self._info
 
     async def get_info(self) -> ConsumerInfo:
-        # Refresh info from server
+        """Get consumer info from the server and refresh the cached :attr:`info`."""
+        self._info = await self._stream.get_consumer_info(self._info.name)
         return self._info
 
     async def reset(self, seq: int | None = None) -> ConsumerReset:

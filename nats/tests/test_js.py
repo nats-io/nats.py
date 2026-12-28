@@ -5525,6 +5525,16 @@ class ObjectStoreTest(SingleJetStreamServerTestCase):
 
         with pytest.raises(nats.js.errors.InvalidBucketNameError):
             await js.create_object_store(bucket="notok!")
+
+        # The bucket name can come from the config, or override it.
+        config = nats.js.api.ObjectStoreConfig(bucket="CONFIG", description="from config")
+        obs = await js.create_object_store(config=config)
+        assert obs._stream == "OBJ_CONFIG"
+        assert (await obs.status()).description == "from config"
+        obs = await js.create_object_store("OVERRIDE", config=config)
+        assert obs._stream == "OBJ_OVERRIDE"
+        assert config.bucket == "CONFIG"
+
         obs = await js.create_object_store(bucket="OBJS", description="testing")
         assert obs._name == "OBJS"
         assert obs._stream == "OBJ_OBJS"

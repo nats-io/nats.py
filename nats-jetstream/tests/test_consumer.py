@@ -4,6 +4,7 @@ import asyncio
 from urllib.parse import urlsplit
 
 import pytest
+from nats.client import Client
 from nats.client.protocol.command import encode_hpub
 from nats.jetstream import ConsumerNotFoundError, JetStream
 from nats.server import Server
@@ -379,6 +380,94 @@ async def test_consumer_next(jetstream: JetStream):
     # Attempt to fetch another message with a short timeout
     with pytest.raises(asyncio.TimeoutError):
         await consumer.next(max_wait=0.5)
+
+
+@pytest.mark.asyncio
+async def test_consumer_next_releases_reply_subscription(jetstream: JetStream, client: Client):
+    stream = await jetstream.create_stream(name="test_next_cleanup", subjects=["NEXT_CLEANUP"])
+    consumer = await stream.create_consumer(name="next_cleanup", ack_policy="explicit")
+    subscriptions = set(client._subscriptions)
+
+    for i in range(3):
+        await jetstream.publish("NEXT_CLEANUP", str(i).encode())
+        msg = await consumer.next(max_wait=1)
+        assert msg.data == str(i).encode()
+        assert set(client._subscriptions) == subscriptions
+        # The acknowledgement uses the message's reply, not the fetch inbox.
+        await msg.double_ack()
+
+    assert (await jetstream.get_consumer_info(stream.name, consumer.name)).num_ack_pending == 0
+
+
+@pytest.mark.asyncio
+async def test_consumer_fetch_releases_inbox_when_unsubscribe_fails(jetstream: JetStream, client: Client, monkeypatch):
+    stream = await jetstream.create_stream(name="cleanup_failure", subjects=["cleanup"])
+    consumer = await stream.create_consumer(name="fetch", ack_policy="explicit")
+    await jetstream.publish("cleanup", b"final")
+    subscriptions = set(client._subscriptions)
+    batch = await consumer.fetch(max_messages=1, max_wait=1)
+    write = client._connection.write
+
+    async def fail_unsubscribe(data: bytes):
+        if data.startswith(b"UNSUB "):
+            raise ConnectionError("UNSUB write failed")
+        await write(data)
+
+    with monkeypatch.context() as transport:
+        transport.setattr(client._connection, "write", fail_unsubscribe)
+        msg = await anext(batch)
+    assert msg.data == b"final"
+    assert set(client._subscriptions) == subscriptions
+    assert await anext(batch, None) is None
+    await msg.double_ack()
+
+
+@pytest.mark.asyncio
+async def test_consumer_fetch_releases_inbox_when_max_bytes_is_used_up(jetstream: JetStream, client: Client):
+    stream = await jetstream.create_stream(name="test_bytes_cleanup", subjects=["BYTES_CLEANUP"])
+    consumer = await stream.create_consumer(name="bytes_cleanup")
+    await jetstream.publish("BYTES_CLEANUP", b"x" * 100)
+    subscriptions = set(client._subscriptions)
+
+    # Both messages are the same size, so the first one gives the exact budget.
+    msg = await consumer.next(max_wait=1)
+    await jetstream.publish("BYTES_CLEANUP", b"x" * 100)
+    size = len(msg.subject) + len(msg.reply) + len(msg.data)
+    batch = await consumer.fetch_nowait(max_bytes=size)
+    assert (await anext(batch)).data == b"x" * 100
+    assert set(client._subscriptions) == subscriptions
+    assert await anext(batch, None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nowait", [False, True])
+async def test_consumer_fetch_releases_inbox_on_last_message(jetstream: JetStream, client: Client, nowait: bool):
+    stream = await jetstream.create_stream(name="test_fetch_cleanup", subjects=["FETCH_CLEANUP"])
+    consumer = await stream.create_consumer(name="fetch_cleanup", ack_policy="explicit")
+    for i in range(3):
+        await jetstream.publish("FETCH_CLEANUP", str(i).encode())
+
+    subscriptions = set(client._subscriptions)
+    if nowait:
+        batch = await consumer.fetch_nowait(max_messages=3)
+    else:
+        batch = await consumer.fetch(max_messages=3, max_wait=1)
+
+    for i in range(3):
+        msg = await anext(batch)
+        assert msg.data == str(i).encode()
+        if i < 2:
+            assert len(client._subscriptions) == len(subscriptions) + 1
+        else:
+            assert set(client._subscriptions) == subscriptions
+        await msg.double_ack()
+
+    for _ in range(2):
+        with pytest.raises(StopAsyncIteration):
+            await anext(batch)
+    assert batch.error is None
+    assert set(client._subscriptions) == subscriptions
+    assert (await jetstream.get_consumer_info(stream.name, consumer.name)).num_ack_pending == 0
 
 
 @pytest.mark.asyncio

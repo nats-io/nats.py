@@ -853,6 +853,23 @@ async def test_publish_with_headers(client):
     assert message.headers.get_all("key2") == ["value2", "value3"]
 
 
+@pytest.mark.asyncio
+async def test_headers_differing_only_in_case_survive_roundtrip(client):
+    """Header names are case-sensitive and case-preserving on the wire."""
+    test_subject = f"test.headers.{uuid.uuid4()}"
+    subscription = await client.subscribe(test_subject)
+    await client.flush()
+
+    headers = Headers({"Trace-Id": ["a", "b"], "trace-id": "c", "TRACE-ID": "d"})
+    await client.publish(test_subject, b"payload", headers=headers)
+
+    message = await subscription.next(timeout=1.0)
+    assert message.headers is not None
+    assert message.headers.asdict() == {"Trace-Id": ["a", "b"], "trace-id": ["c"], "TRACE-ID": ["d"]}
+    assert message.headers.get("Trace-Id") == "a"
+    assert message.headers.get("Trace-ID") is None
+
+
 @pytest.mark.parametrize(
     "key",
     [

@@ -217,20 +217,22 @@ def test_encode_hpub():
         pytest.param(" foo", id="leading_space"),
         pytest.param("foo:bar", id="colon"),
         pytest.param("foo\r\nbar", id="crlf_injection"),
-        pytest.param("(foo)", id="separator"),
-        pytest.param("foo/bar", id="slash"),
+        pytest.param("foo\tbar", id="tab"),
+        pytest.param("foo ", id="trailing_space"),
+        pytest.param("foo\0bar", id="nul"),
+        pytest.param("foo\x7f", id="del"),
         pytest.param("f\u00f6\u00f6", id="non_ascii"),
     ],
 )
 def test_encode_headers_rejects_invalid_key(key):
-    """Header keys must be printable ASCII without separator characters."""
+    """Header keys must be printable ASCII without whitespace or a colon."""
     with pytest.raises(ValueError, match="invalid header key"):
         encode_headers({key: "value"})
 
 
-def test_encode_headers_accepts_token_characters():
-    """Every RFC 7230 token character is a valid header key."""
-    key = "!#$%&'*+-.^_`|~0123456789AZaz"
+def test_encode_headers_accepts_printable_ascii():
+    """Every printable ASCII character except the colon is valid in a header key."""
+    key = "".join(chr(c) for c in range(33, 127) if chr(c) != ":")
     assert encode_headers({key: "v"}) == f"NATS/1.0\r\n{key}: v\r\n\r\n".encode()
 
 
@@ -279,6 +281,57 @@ def test_parse_headers_unicode_error():
     # Invalid UTF-8 in headers
     with pytest.raises(ParseError, match="Invalid header encoding"):
         parse_headers(b"NATS/1.0\r\n\xff\xfe\r\n\r\n")
+
+
+@pytest.mark.parametrize(
+    "version_line",
+    [
+        pytest.param(b"NATS/1.1", id="other_version"),
+        pytest.param(b"NATS/1.0x", id="trailing_garbage"),
+        pytest.param(b"nats/1.0", id="lowercase"),
+        pytest.param(b"HTTP/1.1 200 OK", id="http"),
+        pytest.param(b"foo: bar", id="missing"),
+    ],
+)
+def test_parse_headers_rejects_invalid_version(version_line):
+    """The header block must open with the NATS/1.0 version."""
+    with pytest.raises(ParseError, match="missing NATS version"):
+        parse_headers(version_line + b"\r\nfoo: bar\r\n\r\n")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(b"foo : bar", id="space_before_colon"),
+        pytest.param(b" foo: bar", id="leading_space"),
+        pytest.param(b"foo bar: baz", id="embedded_space"),
+        pytest.param(b"foo\t: bar", id="tab_before_colon"),
+        pytest.param(b": bar", id="empty"),
+        pytest.param(b"f\xc3\xb6\xc3\xb6: bar", id="non_ascii"),
+        pytest.param(b"foo\x7f: bar", id="del"),
+    ],
+)
+def test_parse_headers_rejects_invalid_name(line):
+    """Header names are printable ASCII with no whitespace before the colon."""
+    with pytest.raises(ParseError, match="Invalid header name"):
+        parse_headers(b"NATS/1.0\r\n" + line + b"\r\n\r\n")
+
+
+def test_parse_headers_rejects_bare_newline_in_value():
+    """A value cannot carry a CR or LF that is not part of the line ending."""
+    with pytest.raises(ParseError, match="bare CR or LF"):
+        parse_headers(b"NATS/1.0\r\nfoo: bar\nbaz: qux\r\n\r\n")
+
+
+def test_parse_headers_name_and_value_forms():
+    """Names are case preserving and any printable ASCII but the colon;
+    values take optional surrounding whitespace and may contain colons."""
+    name = "".join(chr(c) for c in range(33, 127) if chr(c) != ":")
+    header_data = (
+        b"NATS/1.0\r\nFoo:nospace\r\nfoo:\t tab \t\r\nempty:\r\ncolons: a:b:c\r\n" + name.encode() + b": x\r\n\r\n"
+    )
+    headers, _, _ = parse_headers(header_data)
+    assert headers == {"Foo": ["nospace"], "foo": ["tab"], "empty": [""], "colons": ["a:b:c"], name: ["x"]}
 
 
 def test_parse_headers_missing_colon():

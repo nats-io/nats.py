@@ -2877,6 +2877,91 @@ class ClientAuthTokenTest(MultiServerAuthTokenTestCase):
 
         await nc.close()
 
+    @async_test
+    async def test_reconnect_continues_after_auth_token_callback_error(self):
+        nc = NATS()
+
+        token_error = RuntimeError("token service is down")
+        token_call_count = 0
+
+        def get_token():
+            nonlocal token_call_count
+            token_call_count += 1
+            if token_call_count == 2:
+                raise token_error
+            return "token"
+
+        reconnected = asyncio.Future()
+        reported_errors = []
+
+        async def reconnected_cb():
+            if not reconnected.done():
+                reconnected.set_result(True)
+
+        async def error_cb(e):
+            reported_errors.append(e)
+
+        options = {
+            "servers": [
+                "nats://127.0.0.1:4223",
+                "nats://127.0.0.1:4224",
+            ],
+            "token": get_token,
+            "reconnected_cb": reconnected_cb,
+            "error_cb": error_cb,
+            "reconnect_time_wait": 0.1,
+            "dont_randomize": True,
+        }
+        await nc.connect(**options)
+
+        # The callback raises on the first attempt to reconnect only.
+        await asyncio.get_running_loop().run_in_executor(None, self.server_pool[0].stop)
+        await asyncio.wait_for(reconnected, 5)
+
+        self.assertTrue(nc.is_connected)
+        self.assertEqual(3, token_call_count)
+        self.assertIn(token_error, reported_errors)
+
+        await nc.close()
+
+    @async_test
+    async def test_reconnect_gives_up_after_auth_token_callback_errors(self):
+        nc = NATS()
+
+        token_call_count = 0
+
+        def get_token():
+            nonlocal token_call_count
+            token_call_count += 1
+            if token_call_count > 1:
+                raise RuntimeError("token service is down")
+            return "token"
+
+        closed = asyncio.Future()
+
+        async def closed_cb():
+            closed.set_result(True)
+
+        async def error_cb(e):
+            pass
+
+        options = {
+            "servers": ["nats://127.0.0.1:4223"],
+            "token": get_token,
+            "closed_cb": closed_cb,
+            "error_cb": error_cb,
+            "reconnect_time_wait": 0.1,
+            "max_reconnect_attempts": 2,
+        }
+        await nc.connect(**options)
+
+        # Failed callbacks count as attempts, so the client doesn't retry forever.
+        await nc.force_reconnect()
+        await asyncio.wait_for(closed, 5)
+
+        self.assertTrue(nc.is_closed)
+        self.assertEqual(4, token_call_count)
+
 
 class ClientTLSTest(TLSServerTestCase):
     @async_test
@@ -4473,6 +4558,49 @@ class ClientReconnectToServerHandlerTest(MultiServerAuthTestCase):
         # Should have received a ServerNotInPoolError on first attempt.
         server_not_in_pool_errors = [e for e in handler_errors if isinstance(e, nats.errors.ServerNotInPoolError)]
         self.assertTrue(len(server_not_in_pool_errors) >= 1)
+
+        await nc.close()
+
+    @async_test
+    async def test_reconnect_to_server_handler_waits_after_error(self):
+        nc = NATS()
+
+        reconnected = asyncio.Future()
+        handler_calls = []
+
+        async def reconnected_cb():
+            if not reconnected.done():
+                reconnected.set_result(True)
+
+        async def error_cb(e):
+            pass
+
+        def handler(servers, server_info):
+            handler_calls.append(time.monotonic())
+            if len(handler_calls) <= 2:
+                raise ValueError("no server picked")
+            return None, 0
+
+        options = {
+            "servers": [
+                "nats://foo:bar@127.0.0.1:4223",
+                "nats://hoge:fuga@127.0.0.1:4224",
+            ],
+            "dont_randomize": True,
+            "reconnect_time_wait": 0.2,
+            "max_reconnect_attempts": 10,
+            "reconnected_cb": reconnected_cb,
+            "error_cb": error_cb,
+            "reconnect_to_server_handler": handler,
+        }
+        await nc.connect(**options)
+
+        await nc.force_reconnect()
+        await asyncio.wait_for(reconnected, 5)
+
+        # Calling the handler again right away would block the event loop.
+        self.assertEqual(3, len(handler_calls))
+        self.assertGreaterEqual(handler_calls[2] - handler_calls[0], 0.35)
 
         await nc.close()
 

@@ -825,21 +825,29 @@ class JetStreamContext(JetStreamManager):
                 except asyncio.CancelledError:
                     break
 
+        async def send_flow_control_response(self) -> None:
+            """
+            Sends the scheduled flow control reply once the messages
+            received before the flow control message are delivered.
+            """
+            if not self._fcr or self.get_js_delivered() < self._fcd:
+                return
+            fc_reply = self._fcr
+            self._fcr = None
+            self._fcd = 0
+            try:
+                await self._conn.publish(fc_reply)
+            except Exception:
+                # The server asks again with its next idle heartbeat.
+                pass
+
         async def check_flow_control_response(self):
             while True:
                 try:
                     if self._conn.is_closed:
                         break
 
-                    if (self._fciseq - self._psub._pending_queue.qsize()) >= self._fcd:
-                        fc_reply = self._fcr
-                        try:
-                            if fc_reply:
-                                await self._conn.publish(fc_reply)
-                        except Exception:
-                            pass
-                        self._fcr = None
-                        self._fcd = 0
+                    await self.send_flow_control_response()
                     await asyncio.sleep(0.25)
                 except asyncio.CancelledError:
                     break
@@ -1011,11 +1019,7 @@ class JetStreamContext(JetStreamManager):
             # In case there is a flow control reply present need to handle here.
             if self._sub and self._sub._jsi:
                 self._sub._jsi._active = True
-                if self._sub._jsi.get_js_delivered() >= self._sub._jsi._fciseq:
-                    fc_reply = self._sub._jsi._fcr
-                    if fc_reply:
-                        await self._conn.publish(fc_reply)
-                        self._sub._jsi._fcr = None
+                await self._sub._jsi.send_flow_control_response()
             return msg
 
         async def unsubscribe(self, limit: int = 0):

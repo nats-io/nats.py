@@ -3607,6 +3607,36 @@ class OrderedConsumerTest(SingleJetStreamServerTestCase):
         await nc.close()
 
     @async_test
+    async def test_flow_control_with_message_iterator(self):
+        nc = await nats.connect()
+        js = nc.jetstream()
+
+        # Large enough for the server to wait for several flow control replies.
+        payloads = [bytes([i % 256]) * 128 * 1024 for i in range(128)]
+        await js.add_stream(name="flow", subjects=["flow"], storage="memory")
+        for payload in payloads:
+            await js.publish("flow", payload)
+
+        async def read_all(sub):
+            received = []
+            async for msg in sub.messages:
+                received.append(msg.data)
+                if len(received) == len(payloads):
+                    return received
+
+        # Nothing else may answer the server: the first heartbeat is a minute away,
+        # and the timer that ordered consumers also use is stopped.
+        for ordered in (False, True):
+            with self.subTest(ordered=ordered):
+                sub = await js.subscribe("flow", ordered_consumer=ordered, flow_control=True, idle_heartbeat=60)
+                if ordered:
+                    sub._sub._jsi._fctask.cancel()
+                assert await asyncio.wait_for(read_all(sub), timeout=10) == payloads
+                await sub.unsubscribe()
+
+        await nc.close()
+
+    @async_test
     async def test_ordered_consumer(self):
         errors = []
 

@@ -31,6 +31,7 @@ class Header(str, Enum):
     EXPECTED_LAST_MSG_ID = "Nats-Expected-Last-Msg-Id"
     EXPECTED_LAST_SEQUENCE = "Nats-Expected-Last-Sequence"
     EXPECTED_LAST_SUBJECT_SEQUENCE = "Nats-Expected-Last-Subject-Sequence"
+    EXPECTED_LAST_SUBJECT_SEQUENCE_SUBJECT = "Nats-Expected-Last-Subject-Sequence-Subject"
     EXPECTED_STREAM = "Nats-Expected-Stream"
     # Decimal counter delta, for example ``"5"`` or ``"-2"`` (ADR-49).
     INCR = "Nats-Incr"
@@ -1038,6 +1039,11 @@ class KeyValueConfig(Base):
     limit_marker_ttl: Optional[float] = None  # in seconds; client-side only
     metadata: Optional[Dict[str, str]] = None  # User-defined string key/value pairs.
 
+    @classmethod
+    def from_response(cls, resp: Dict[str, Any]):
+        cls._convert_nanoseconds(resp, "ttl")
+        return super().from_response(resp)
+
     def as_dict(self) -> Dict[str, object]:
         result = super().as_dict()
         result["ttl"] = self._to_nanoseconds(self.ttl)
@@ -1072,6 +1078,11 @@ class ObjectStoreConfig(Base):
     storage: Optional[StorageType] = None
     replicas: int = 1
     placement: Optional[Placement] = None
+
+    @classmethod
+    def from_response(cls, resp: Dict[str, Any]):
+        cls._convert_nanoseconds(resp, "ttl")
+        return super().from_response(resp)
 
     def as_dict(self) -> Dict[str, object]:
         result = super().as_dict()

@@ -545,7 +545,8 @@ class PullConsumer(Consumer):
         return self._info
 
     async def get_info(self) -> ConsumerInfo:
-        # Refresh info from server
+        """Get consumer info from the server and refresh the cached :attr:`info`."""
+        self._info = await self._stream.get_consumer_info(self._info.name)
         return self._info
 
     async def reset(self, seq: int | None = None) -> ConsumerReset:

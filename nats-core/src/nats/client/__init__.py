@@ -475,7 +475,7 @@ class Client(AbstractAsyncContextManager["Client"]):
     # Ping/pong
     _ping_interval: float
     _max_outstanding_pings: int
-    _pings_outstanding: int
+    _pings_outstanding: int  # Unanswered keepalive PINGs sent by the timer.
     _last_pong_received: float
     _last_ping_sent: float
     _pong_waker: asyncio.Event
@@ -1416,10 +1416,13 @@ class Client(AbstractAsyncContextManager["Client"]):
         await self._connection.write(b"".join(pending))
 
     async def _ping(self) -> None:
-        """Send a PING to the server."""
+        """Send a PING to the server.
+
+        Flush and rtt PINGs are not keepalive probes, so they do not increment
+        the outstanding keepalive count.
+        """
         self._pong_waker.clear()
         logger.debug("->> PING")
-        self._pings_outstanding += 1
         self._last_ping_sent = asyncio.get_running_loop().time()
         await self._connection.write(encode_ping())
 

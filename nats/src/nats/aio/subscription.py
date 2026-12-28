@@ -296,7 +296,9 @@ class Subscription:
                     future.cancel()
             self._conn._remove_sub(self._id)
 
-        if not self._conn.is_reconnecting:
+        # An open subscription gets its limit when the reconnect replays it. A closed
+        # one isn't replayed, but its SUB may still be queued and has to be undone.
+        if self._closed or not self._conn.is_reconnecting:
             await self._conn._send_unsubscribe(self._id, limit=limit)
 
     def _stop_processing(self) -> None:

@@ -168,6 +168,17 @@ async def test_create_history_too_large(jetstream: JetStream):
         await create_key_value(jetstream, KeyValueConfig(bucket="TEST", history=65))
 
 
+@pytest.mark.parametrize("history", [0, -1])
+async def test_history_too_small(jetstream: JetStream, history: int):
+    """History below 1 is rejected when creating or updating a bucket."""
+    with pytest.raises(KeyValueError, match="history must be at least 1"):
+        await create_key_value(jetstream, KeyValueConfig(bucket="TEST", history=history))
+
+    await create_key_value(jetstream, KeyValueConfig(bucket="TEST"))
+    with pytest.raises(KeyValueError, match="history must be at least 1"):
+        await update_key_value(jetstream, KeyValueConfig(bucket="TEST", history=history))
+
+
 async def test_create_idempotent(jetstream: JetStream):
     """Creating a bucket with identical config succeeds (idempotent)."""
     await create_key_value(jetstream, KeyValueConfig(bucket="TEST"))

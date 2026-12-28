@@ -1247,3 +1247,52 @@ async def test_consumer_reset_below_start_seq_rejected(jetstream: JetStream):
 
     with pytest.raises(ConsumerInvalidResetError):
         await stream.reset_consumer("pinned", seq=1)
+
+
+@pytest.mark.parametrize("failure", ["invalid_timeout", "publish_error", "cancel"])
+async def test_failed_fetch_setup_releases_inbox(jetstream, client, monkeypatch, failure):
+    stream = await jetstream.create_stream(name="SETUP", subjects=["setup"])
+    consumer = await stream.create_consumer(name="reader")
+    subscriptions = set(client._subscriptions)
+    if failure == "invalid_timeout":
+        with pytest.raises(ValueError):
+            await consumer.fetch(max_messages=1, max_wait=float("nan"))
+    else:
+        publishing = asyncio.Event()
+
+        async def fail_publish(*args, **kwargs):
+            publishing.set()
+            if failure == "cancel":
+                await asyncio.Future()
+            raise OSError("publish failed")
+
+        monkeypatch.setattr(client, "publish", fail_publish)
+        task = asyncio.create_task(consumer.fetch(max_messages=1, max_wait=1))
+        await asyncio.wait_for(publishing.wait(), 2)
+        if failure == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if failure == "cancel" else OSError):
+            await task
+    assert set(client._subscriptions) == subscriptions
+
+
+async def test_fetch_preserves_publish_error_if_unsubscribe_also_fails(jetstream, client, monkeypatch):
+    stream = await jetstream.create_stream(name="SETUP", subjects=["setup"])
+    consumer = await stream.create_consumer(name="reader")
+    subscriptions = set(client._subscriptions)
+    write = client._connection.write
+
+    async def fail_publish(*args, **kwargs):
+        raise OSError("publish failed")
+
+    async def fail_unsubscribe(command):
+        if command.startswith(b"UNSUB "):
+            raise ConnectionError("unsubscribe failed")
+        await write(command)
+
+    monkeypatch.setattr(client, "publish", fail_publish)
+    monkeypatch.setattr(client._connection, "write", fail_unsubscribe)
+    with pytest.raises(OSError, match="publish failed") as exc:
+        await consumer.fetch(max_messages=1, max_wait=1)
+    assert isinstance(exc.value.__cause__, ConnectionError)
+    assert set(client._subscriptions) == subscriptions

@@ -2097,6 +2097,38 @@ class ClientTest(SingleServerTestCase):
 
         await nc.close()
 
+    @async_test
+    async def test_publish_max_payload_includes_headers(self):
+        nc = await nats.connect()
+        sub = await nc.subscribe("foo")
+        headers = {"X-Trace": "abc"}
+        header_size = len(b"NATS/1.0\r\nX-Trace: abc\r\n\r\n")
+
+        # The headers do not fit anymore, the server would close the connection.
+        with self.assertRaises(nats.errors.MaxPayloadError):
+            await nc.publish("foo", b"A" * (nc.max_payload - header_size + 1), headers=headers)
+
+        largest = b"A" * (nc.max_payload - header_size)
+        await nc.publish("foo", largest, headers=headers)
+        msg = await sub.next_msg(timeout=2)
+        self.assertEqual(msg.data, largest)
+        self.assertEqual(msg.headers, headers)
+        self.assertTrue(nc.is_connected)
+
+        await nc.close()
+
+    @async_test
+    async def test_publish_while_disconnected_counts_headers_as_pending(self):
+        nc = NATS()
+        nc._max_pending_size = 1024
+
+        with self.assertRaises(nats.errors.OutboundBufferLimitError):
+            await nc.publish("foo", b"hi", headers={"X-Trace": "A" * 1024})
+        self.assertEqual(nc.pending_data_size, 0)
+
+        await nc.publish("foo", b"hi", headers={"X-Trace": "abc"})
+        self.assertGreater(nc.pending_data_size, 0)
+
 
 class ClientReconnectTest(MultiServerAuthTestCase):
     @async_test

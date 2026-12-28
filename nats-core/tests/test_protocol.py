@@ -86,6 +86,7 @@ async def test_parse_hmsg():
     assert msg.reply == "reply.to"
     assert msg.payload == b"hello"
     assert msg.headers == {}
+    assert msg.header_size == header_size
 
     # Test invalid sizes
     reader = asyncio.StreamReader()

@@ -73,6 +73,7 @@ class HMsg(NamedTuple):
     payload: bytes
     status_code: str | None
     status_description: str | None
+    header_size: int
 
 
 class Info(NamedTuple):
@@ -272,7 +273,7 @@ async def parse_hmsg(reader: Reader, args: list[bytes]) -> HMsg:
     sid = sid_bytes.decode()
     reply = reply_bytes.decode() if reply_bytes is not None else None
 
-    return HMsg("HMSG", subject, sid, reply, headers, payload, status_code, status_description)
+    return HMsg("HMSG", subject, sid, reply, headers, payload, status_code, status_description, header_size)
 
 
 async def parse_info(args: list[bytes]) -> Info:

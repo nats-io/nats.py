@@ -1,10 +1,13 @@
 """Tests for JetStream consumer functionality."""
 
 import asyncio
+from urllib.parse import urlsplit
 
 import pytest
 from nats.client import Client
+from nats.client.protocol.command import encode_hpub
 from nats.jetstream import ConsumerNotFoundError, JetStream
+from nats.server import Server
 
 
 @pytest.mark.asyncio
@@ -167,6 +170,138 @@ async def test_consumer_fetch_with_max_bytes(jetstream: JetStream):
 
 
 @pytest.mark.asyncio
+async def test_consumer_fetch_nowait_with_max_bytes(jetstream: JetStream):
+    """fetch_nowait(max_bytes=...) returns every available message that fits."""
+    stream = await jetstream.create_stream(name="test_nowait_max_bytes", subjects=["NOWAITBYTES"])
+    for _ in range(5):
+        await jetstream.publish("NOWAITBYTES", b"a" * 1000)
+    consumer = await stream.create_consumer(name="nowait_max_bytes_consumer")
+
+    # Each message counts as its payload plus its subject and reply subject.
+    batch = await consumer.fetch_nowait(max_bytes=2500)
+    assert len([msg async for msg in batch]) == 2
+
+    batch = await consumer.fetch_nowait(max_bytes=1_000_000)
+    assert len([msg async for msg in batch]) == 3
+    assert batch.error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "encoded_headers"),
+    [
+        (None, b""),
+        ({"Key": "value"}, b"NATS/1.0\r\nKey: value\r\n\r\n"),
+        ({"Key": ["one", "two"]}, b"NATS/1.0\r\nKey: one\r\nKey: two\r\n\r\n"),
+    ],
+)
+@pytest.mark.parametrize("nowait", [True, False])
+async def test_consumer_fetch_ends_when_max_bytes_is_used_up(
+    jetstream: JetStream, nowait: bool, headers, encoded_headers: bytes
+):
+    """The batch ends on its own when the messages add up to exactly max_bytes."""
+    stream = await jetstream.create_stream(name="test_exact_bytes", subjects=["EXACT"])
+    for _ in range(3):
+        await jetstream.publish("EXACT", b"data", headers=headers)
+    # Same name length and sequence digits, so messages have the same size for both consumers.
+    probe = await stream.create_consumer(name="consumer1")
+    batch = await probe.fetch_nowait(max_messages=2)
+    size = sum([len(msg.subject) + len(msg.reply) + len(encoded_headers) + len(msg.data) async for msg in batch])
+
+    consumer = await stream.create_consumer(name="consumer2")
+    if nowait:
+        batch = await consumer.fetch_nowait(max_bytes=size)
+    else:
+        batch = await consumer.fetch(max_bytes=size, max_wait=30)
+    messages = await asyncio.wait_for(_collect(batch), timeout=5)
+    assert len(messages) == 2
+    assert batch.error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", [b"NATS/1.0\r\nKey:  value\r\n\r\n", b"NATS/1.0\r\n\r\n"])
+async def test_exact_byte_budget_with_raw_headers(jetstream: JetStream, server: Server, block: bytes):
+    """Both optional whitespace and an empty header block count toward max_bytes."""
+    stream = await jetstream.create_stream(name="EXACT", subjects=["WIRE"])
+
+    # Send the exact bytes without normalizing them through the client header encoder.
+    url = urlsplit(server.client_url)
+    reader, writer = await asyncio.open_connection(url.hostname, url.port)
+    try:
+        assert (await reader.readline()).startswith(b"INFO ")
+        writer.write(b'CONNECT {"verbose":false,"headers":true}\r\n')
+        frame = encode_hpub(b"WIRE", b"data", header_data=block)
+        writer.write(frame * 3 + b"PING\r\n")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), 2) == b"PONG\r\n"
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+    probe = await stream.create_consumer(name="consumer1")
+    initial = await probe.fetch_nowait(max_messages=2)
+    sizes = [len(m.subject.encode()) + len(m.reply.encode()) + len(block) + len(m.data) async for m in initial]
+    assert len(sizes) == 2
+    consumer = await stream.create_consumer(name="consumer2")
+    batch = await consumer.fetch_nowait(max_bytes=sum(sizes))
+    messages = await asyncio.wait_for(_collect(batch), 2)
+    assert len(messages) == 2
+    assert batch.error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["fetch_nowait", "fetch"])
+async def test_max_bytes_respects_consumer_max_batch(jetstream: JetStream, method: str):
+    """A byte-limited pull stays within the consumer's max_batch instead of being rejected."""
+    stream = await jetstream.create_stream(name="test_bytes_max_batch", subjects=["CAPPED"])
+    for i in range(3):
+        await jetstream.publish("CAPPED", f"message {i}".encode())
+    consumer = await stream.create_consumer(name="capped", max_batch=2)
+
+    batch = await getattr(consumer, method)(max_bytes=4096)
+    messages = await asyncio.wait_for(_collect(batch), timeout=5)
+    assert [msg.data for msg in messages] == [b"message 0", b"message 1"]
+    assert batch.error is None
+
+
+@pytest.mark.asyncio
+async def test_messages_max_bytes_respects_consumer_max_batch(jetstream: JetStream):
+    """A byte-limited stream delivers messages from a consumer with max_batch set."""
+    stream = await jetstream.create_stream(name="test_stream_max_batch", subjects=["CAPPED"])
+    for i in range(3):
+        await jetstream.publish("CAPPED", f"message {i}".encode())
+    consumer = await stream.create_consumer(name="capped", max_batch=2)
+
+    messages = await consumer.messages(max_bytes=4096)
+    try:
+        received = [(await asyncio.wait_for(anext(messages), timeout=5)).data for _ in range(3)]
+    finally:
+        await messages.stop()
+    assert received == [b"message 0", b"message 1", b"message 2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_bytes", [0, -1])
+@pytest.mark.parametrize("method", ["fetch_nowait", "fetch", "messages"])
+async def test_nonpositive_max_bytes_is_rejected_before_pulling(jetstream: JetStream, method: str, max_bytes: int):
+    """An invalid byte budget raises without consuming any messages."""
+    stream = await jetstream.create_stream(name="test_bad_max_bytes", subjects=["BADBYTES"])
+    for _ in range(3):
+        await jetstream.publish("BADBYTES", b"data")
+    consumer = await stream.create_consumer(name="bad_max_bytes", ack_policy="none")
+
+    with pytest.raises(ValueError, match="max_bytes must be greater than 0"):
+        await getattr(consumer, method)(max_bytes=max_bytes)
+
+    batch = await consumer.fetch_nowait(max_messages=3)
+    assert len(await _collect(batch)) == 3
+
+
+async def _collect(batch):
+    return [msg async for msg in batch]
+
+
+@pytest.mark.asyncio
 async def test_consumer_delete_during_fetch(jetstream: JetStream):
     """Test deleting a consumer while a fetch is in progress."""
     # Create a stream
@@ -285,6 +420,23 @@ async def test_consumer_fetch_releases_inbox_when_unsubscribe_fails(jetstream: J
     assert set(client._subscriptions) == subscriptions
     assert await anext(batch, None) is None
     await msg.double_ack()
+
+
+@pytest.mark.asyncio
+async def test_consumer_fetch_releases_inbox_when_max_bytes_is_used_up(jetstream: JetStream, client: Client):
+    stream = await jetstream.create_stream(name="test_bytes_cleanup", subjects=["BYTES_CLEANUP"])
+    consumer = await stream.create_consumer(name="bytes_cleanup")
+    await jetstream.publish("BYTES_CLEANUP", b"x" * 100)
+    subscriptions = set(client._subscriptions)
+
+    # Both messages are the same size, so the first one gives the exact budget.
+    msg = await consumer.next(max_wait=1)
+    await jetstream.publish("BYTES_CLEANUP", b"x" * 100)
+    size = len(msg.subject) + len(msg.reply) + len(msg.data)
+    batch = await consumer.fetch_nowait(max_bytes=size)
+    assert (await anext(batch)).data == b"x" * 100
+    assert set(client._subscriptions) == subscriptions
+    assert await anext(batch, None) is None
 
 
 @pytest.mark.asyncio

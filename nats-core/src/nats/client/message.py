@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast, overload
 
 _MISSING = object()
@@ -212,6 +212,7 @@ class Message:
         reply: Optional reply subject for request-reply messaging
         headers: Optional message headers
         status: Optional NATS status information
+        header_size: Original header block size in bytes, if received via HMSG
     """
 
     subject: str
@@ -219,3 +220,4 @@ class Message:
     reply: str | None = None
     headers: Headers | None = None
     status: Status | None = None
+    header_size: int | None = field(default=None, kw_only=True, repr=False, compare=False)

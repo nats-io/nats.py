@@ -108,6 +108,13 @@ URL credentials take precedence over token, user/password and bare NKey options.
 They are percent-decoded once. JWT and credentials-file handlers remain active.
 Configured servers retain their own credentials; discovery cannot replace them.
 
+ML-DSA credentials require a server with ML-DSA support and a build of
+`nkeys[pq]` that provides `KeyPair.sign_nonce`. Pass `jwt=Path("user.creds")`
+or `nkey=Path("user.nk")` to `connect()` to sign each new server nonce,
+including on reconnect. Ed25519 works with older versions of `nkeys`.
+Custom signature callbacks remain responsible for signing and encoding the
+nonce response.
+
 The default connection timeout is 5 seconds. Direct TCP and WebSocket connections
 first resolve the configured name under a separate timeout of the same length.
 All resolved addresses then share one budget for TCP setup, TLS, the WebSocket

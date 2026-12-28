@@ -89,6 +89,8 @@ from nats.client.subscription import Subscription
 if TYPE_CHECKING:
     import types
 
+    import nkeys
+
 from collections.abc import Callable, Mapping
 
 logger = logging.getLogger("nats.client")
@@ -1929,6 +1931,13 @@ def _import_nkeys():
     return nkeys
 
 
+def _sign_nonce(kp: nkeys.KeyPair, nonce: str) -> bytes:
+    """Use the NATS client authentication context for ML-DSA."""
+    # Older nkeys releases support only Ed25519, which uses plain signing.
+    sign = getattr(kp, "sign_nonce", kp.sign)
+    return base64.urlsafe_b64encode(sign(nonce.encode())).rstrip(b"=")
+
+
 def _setup_nkey_auth(
     nkey: str | Path | tuple[Callable[[], str], Callable[[str], bytes]],
 ) -> tuple[Callable[[], str], Callable[[str], bytes]]:
@@ -1958,9 +1967,7 @@ def _setup_nkey_auth(
         return kp.public_key.decode()
 
     def signature_handler(nonce: str) -> bytes:
-        kp = nkeys.from_seed(seed_bytes)
-        sig = kp.sign(nonce.encode())
-        return base64.urlsafe_b64encode(sig).rstrip(b"=")
+        return _sign_nonce(nkeys.from_seed(seed_bytes), nonce)
 
     return public_key_handler, signature_handler
 
@@ -2037,9 +2044,7 @@ def _setup_jwt_auth(
         return jwt_content
 
     def signature_handler(nonce: str) -> bytes:
-        kp = nkeys.from_seed(seed_bytes)
-        sig = kp.sign(nonce.encode())
-        return base64.urlsafe_b64encode(sig).rstrip(b"=")
+        return _sign_nonce(nkeys.from_seed(seed_bytes), nonce)
 
     return jwt_handler, signature_handler
 

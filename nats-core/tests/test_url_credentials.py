@@ -1,6 +1,7 @@
-"""URL credentials override options and travel with their discovery lineage."""
+"""CONNECT credentials, nonce signatures and URL credential precedence."""
 
 import asyncio
+import base64
 import contextlib
 import json
 from contextlib import asynccontextmanager
@@ -46,7 +47,7 @@ async def peer(*, peers=(), single_use=False):
                 host="localhost",
                 port=4222,
                 headers=True,
-                nonce="nonce",
+                nonce="nonce" if connections == 1 else f"nonce-{connections}",
                 connect_urls=list(peers),
             )
             writer.write(b"INFO " + json.dumps(info).encode() + b"\r\n")
@@ -130,3 +131,54 @@ async def test_discovered_peer_inherits_url_credentials_and_nkey_suppression():
                 frame = await asyncio.wait_for(frames.get(), 5)
                 assert frame["auth_token"] == "original"
                 assert "user" not in frame and "pass" not in frame and "nkey" not in frame
+
+
+@pytest.mark.parametrize("auth", ["nkey", "jwt"])
+@pytest.mark.parametrize("algorithm", ["ed25519", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"])
+async def test_connect_and_reconnect_sign_fresh_nonces(auth, algorithm):
+    nkeys = pytest.importorskip("nkeys")
+    if algorithm == "ed25519":
+        kp = nkeys.from_seed(nkeys.encode_seed(bytes(range(32)), nkeys.PREFIX_BYTE_USER))
+    else:
+        if not hasattr(nkeys.KeyPair, "sign_nonce"):
+            pytest.skip("requires nkeys with ML-DSA support")
+        pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
+        kp = nkeys.from_raw_seed(bytes(range(32)), nkeys.PREFIX_BYTE_USER, algorithm)
+
+    seed = kp.seed.decode()
+    jwt = "opaque.jwt.token"
+    async with peer() as (port, frames):
+        async with await connect(
+            f"nats://127.0.0.1:{port}",
+            nkey=seed if auth == "nkey" else None,
+            jwt=(jwt, seed) if auth == "jwt" else None,
+            reconnect_time_wait=0,
+        ) as client:
+            for attempt, nonce in enumerate((b"nonce", b"nonce-2")):
+                if attempt:
+                    await asyncio.wait_for(client.force_reconnect(), 5)
+                frame = await asyncio.wait_for(frames.get(), 5)
+                assert frame[auth] == (kp.public_key.decode() if auth == "nkey" else jwt)
+                assert ("jwt" if auth == "nkey" else "nkey") not in frame
+                sig = base64.urlsafe_b64decode(frame["sig"] + "==")
+                assert frame["sig"] == base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+                if algorithm == "ed25519":
+                    assert kp.verify(nonce, sig)
+                else:
+                    assert kp.verify(nonce, sig, context=b"NATS client auth nonce v1")
+                    with pytest.raises(nkeys.ErrInvalidSignature):
+                        kp.verify(nonce, sig)
+
+
+async def test_nonce_signing_failure_does_not_retry_plain_signing(monkeypatch):
+    nkeys = pytest.importorskip("nkeys")
+
+    def fail(nonce):
+        raise ValueError("nonce signing failed")
+
+    kp = nkeys.from_seed(nkeys.encode_seed(bytes(32), nkeys.PREFIX_BYTE_USER))
+    monkeypatch.setattr(kp, "sign_nonce", fail, raising=False)
+    monkeypatch.setattr(nkeys, "from_seed", lambda _: kp)
+    async with peer() as (port, _):
+        with pytest.raises(ValueError, match="nonce signing failed"):
+            await connect(f"nats://127.0.0.1:{port}", nkey=kp.seed.decode(), allow_reconnect=False)

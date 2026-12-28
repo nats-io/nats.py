@@ -31,7 +31,7 @@ from io import BytesIO
 from pathlib import Path
 from random import shuffle
 from secrets import token_hex
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import ParseResult, urlparse
 
 try:
@@ -60,6 +60,9 @@ from .subscription import (
     Subscription,
 )
 from .transport import WS_MAX_FRAME_SIZE, TcpTransport, Transport, WebSocketTransport
+
+if TYPE_CHECKING:
+    import nkeys
 
 try:
     from importlib.metadata import version
@@ -173,6 +176,16 @@ class RawCredentials(UserString):
 
 
 Credentials = Union[str, Tuple[str, str], RawCredentials, Path]
+
+
+def _sign_nonce(kp: nkeys.KeyPair, nonce: str) -> bytes:
+    """Sign a CONNECT challenge and release the temporary key pair."""
+    try:
+        # sign_nonce selects the ML-DSA client context. Older nkeys only supports Ed25519.
+        sign = getattr(kp, "sign_nonce", kp.sign)
+        return base64.b64encode(sign(nonce.encode()))
+    finally:
+        kp.wipe()
 
 
 @dataclass
@@ -711,15 +724,7 @@ class Client:
                 with open(creds[1], "rb") as f:
                     seed = bytearray(os.fstat(f.fileno()).st_size)
                     f.readinto(seed)  # type: ignore[attr-defined]
-                kp = nkeys.from_seed(seed)
-                raw_signed = kp.sign(nonce.encode())
-                sig = base64.b64encode(raw_signed)
-
-                # Best effort attempt to clear from memory.
-                kp.wipe()
-                del kp
-                del seed
-                return sig
+                return _sign_nonce(nkeys.from_seed(seed), nonce)
 
             self._signature_cb = sig_cb
         elif isinstance(creds, str) or isinstance(creds, UserString) or isinstance(creds, Path):
@@ -731,15 +736,7 @@ class Client:
 
             def sig_cb(nonce: str) -> bytes:
                 user_seed = self._read_creds_user_nkey(creds)
-                kp = nkeys.from_seed(user_seed)
-                raw_signed = kp.sign(nonce.encode())
-                sig = base64.b64encode(raw_signed)
-
-                # Delete all state related to the keys.
-                kp.wipe()
-                del user_seed
-                del kp
-                return sig
+                return _sign_nonce(nkeys.from_seed(user_seed), nonce)
 
             self._signature_cb = sig_cb
 
@@ -807,19 +804,13 @@ class Client:
             return key_pair
 
         kp = _get_nkeys_seed()
-        self._public_nkey = kp.public_key.decode()
-        kp.wipe()
-        del kp
+        try:
+            self._public_nkey = kp.public_key.decode()
+        finally:
+            kp.wipe()
 
         def sig_cb(nonce: str) -> bytes:
-            kp = _get_nkeys_seed()
-            raw_signed = kp.sign(nonce.encode())
-            sig = base64.b64encode(raw_signed)
-
-            # Best effort attempt to clear from memory.
-            kp.wipe()
-            del kp
-            return sig
+            return _sign_nonce(_get_nkeys_seed(), nonce)
 
         self._signature_cb = sig_cb
 

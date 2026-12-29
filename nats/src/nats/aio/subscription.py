@@ -95,6 +95,7 @@ class Subscription:
             self._pending_next_msgs_calls = None
         self._pending_size = 0
         self._wait_for_msgs_task = None
+        self._cb_running = False
         self._message_iterator = None
 
         # For JetStream enabled subscriptions.
@@ -290,7 +291,10 @@ class Subscription:
         self._max_msgs = limit
         if limit == 0 or (self._received >= limit and self._pending_queue.empty()):
             self._closed = True
-            self._stop_processing()
+            # A callback still handling the last message within the limit may
+            # finish, the processing task then stops by itself.
+            if limit == 0 or not self._cb_running:
+                self._stop_processing()
             if self._pending_next_msgs_calls:
                 for future in self._pending_next_msgs_calls.values():
                     future.cancel()
@@ -322,6 +326,7 @@ class Subscription:
                 msg = await self._pending_queue.get()
                 self._pending_size -= len(msg.data)
 
+                self._cb_running = True
                 try:
                     # Invoke depending of type of handler.
                     await self._cb(msg)
@@ -335,6 +340,7 @@ class Subscription:
                     if error_cb:
                         await error_cb(e)
                 finally:
+                    self._cb_running = False
                     # indicate the message finished processing so drain can continue.
                     self._pending_queue.task_done()
 

@@ -1244,6 +1244,72 @@ class ClientTest(SingleServerTestCase):
             await nc.close()
 
     @async_test
+    async def test_auto_unsub_lets_running_callback_finish(self):
+        nc = await nats.connect()
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        done = asyncio.Event()
+
+        async def handler(msg):
+            started.set()
+            await finish.wait()
+            done.set()
+
+        try:
+            sub = await nc.subscribe("tests.running", cb=handler)
+            await nc.publish("tests.running", b"last")
+            await asyncio.wait_for(started.wait(), 1)
+
+            # The limit is already reached, and the queue is empty.
+            await sub.unsubscribe(limit=1)
+            finish.set()
+            await asyncio.wait_for(done.wait(), 1)
+
+            # The processing task stops once the callback is done.
+            await asyncio.wait([sub._wait_for_msgs_task], timeout=1)
+            self.assertTrue(sub._wait_for_msgs_task.done())
+        finally:
+            finish.set()
+            await nc.close()
+
+    @async_test
+    async def test_auto_unsub_from_callback(self):
+        nc = await nats.connect()
+        done = asyncio.Event()
+
+        async def handler(msg):
+            await sub.unsubscribe(limit=1)
+            await asyncio.sleep(0)
+            done.set()
+
+        try:
+            sub = await nc.subscribe("tests.self", cb=handler)
+            await nc.publish("tests.self", b"last")
+            await asyncio.wait_for(done.wait(), 1)
+        finally:
+            await nc.close()
+
+    @async_test
+    async def test_auto_unsub_stops_idle_callback_task(self):
+        nc = await nats.connect()
+        done = asyncio.Event()
+
+        async def handler(msg):
+            done.set()
+
+        try:
+            sub = await nc.subscribe("tests.idle", cb=handler)
+            await nc.publish("tests.idle", b"last")
+            await asyncio.wait_for(done.wait(), 1)
+            await nc.flush()
+
+            await sub.unsubscribe(limit=1)
+            await asyncio.wait([sub._wait_for_msgs_task], timeout=1)
+            self.assertTrue(sub._wait_for_msgs_task.done())
+        finally:
+            await nc.close()
+
+    @async_test
     async def test_subscribe_iterate_next_msg(self):
         nc = NATS()
         msgs = []

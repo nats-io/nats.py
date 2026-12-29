@@ -633,7 +633,7 @@ class Client:
                 if server.uri.username or server.uri.password:
                     server_auth_configured = True
                     break
-        if user or password or token or server_auth_configured:
+        if user or password or token or server_auth_configured or user_jwt_cb is not None:
             self._auth_configured = True
 
         if self._user_credentials is not None or self._nkeys_seed is not None or self._nkeys_seed_str is not None:
@@ -1899,9 +1899,11 @@ class Client:
             options["no_responders"] = self._server_info["headers"]
 
         if self._auth_configured:
-            if "nonce" in self._server_info and self._signature_cb is not None:
-                sig = self._signature_cb(self._server_info["nonce"])
-                options["sig"] = sig.decode()
+            nonce = self._server_info.get("nonce")
+            if self._user_jwt_cb is not None or (nonce and self._signature_cb is not None):
+                if nonce and self._signature_cb is not None:
+                    sig = self._signature_cb(nonce)
+                    options["sig"] = sig.decode()
 
                 if self._user_jwt_cb is not None:
                     jwt = self._user_jwt_cb()

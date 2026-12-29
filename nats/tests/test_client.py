@@ -222,6 +222,30 @@ class ClientReconnectPermissionErrorTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(nc.stats["reconnects"], 0)
 
 
+class ClientConnectAuthConfigTest(unittest.IsolatedAsyncioTestCase):
+    async def test_connect_with_user_jwt_cb_only_sets_auth_configured(self):
+        nc = NATS()
+        server = mock.Mock(reconnects=0)
+        jwt_cb = mock.Mock(return_value=bytearray(b"bearer-jwt"))
+
+        async def select_server():
+            nc._current_server = server
+
+        with mock.patch.object(nc, "_select_next_server", side_effect=select_server):
+            with mock.patch.object(nc, "_process_connect_init", new_callable=mock.AsyncMock):
+                await nc.connect(user_jwt_cb=jwt_cb)
+
+        self.assertTrue(nc._auth_configured)
+        self.assertIs(nc._user_jwt_cb, jwt_cb)
+        self.assertIsNone(nc._signature_cb)
+        options = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+        self.assertEqual(options["jwt"], "bearer-jwt")
+        self.assertNotIn("sig", options)
+        self.assertNotIn("nkey", options)
+        self.assertNotIn("user", options)
+        jwt_cb.assert_called_once_with()
+
+
 class ClientUtilsTest(unittest.TestCase):
     def signed_client(self, jwt_auth=True):
         nc = NATS()
@@ -291,6 +315,76 @@ class ClientUtilsTest(unittest.TestCase):
         self.assertEqual(options["pass"], "test-password")
         self.assertEqual(options["auth_token"], "test-token")
         token.assert_called_once_with()
+
+    def test_jwt_connect_command_without_signature_cb(self):
+        for jwt_value in (b"test-jwt", bytearray(b"test-jwt")):
+            for include_nonce in (True, False):
+                with self.subTest(jwt_type=type(jwt_value).__name__, include_nonce=include_nonce):
+                    nc = NATS()
+                    nc.options.update(
+                        verbose=False,
+                        pedantic=False,
+                        name=None,
+                        no_echo=False,
+                        user=None,
+                        password=None,
+                        token=None,
+                    )
+                    nc._auth_configured = True
+                    if include_nonce:
+                        nc._server_info["nonce"] = "test-nonce"
+                    nc._user_jwt_cb = mock.Mock(return_value=jwt_value)
+
+                    options = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+
+                    self.assertEqual(options["jwt"], "test-jwt")
+                    self.assertNotIn("sig", options)
+                    self.assertNotIn("nkey", options)
+                    self.assertNotIn("user", options)
+                    nc._user_jwt_cb.assert_called_once_with()
+
+    def test_jwt_connect_command_with_signature_cb_without_nonce(self):
+        for nonce in (None, ""):
+            with self.subTest(nonce=nonce):
+                nc = self.signed_client(jwt_auth=True)
+                if nonce is None:
+                    nc._server_info.pop("nonce", None)
+                else:
+                    nc._server_info["nonce"] = nonce
+
+                options = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+
+                self.assertEqual(options["jwt"], "test-jwt")
+                self.assertNotIn("sig", options)
+                self.assertNotIn("nkey", options)
+                self.assertNotIn("user", options)
+                nc._signature_cb.assert_not_called()
+                nc._user_jwt_cb.assert_called_once_with()
+
+    def test_jwt_connect_command_without_signature_cb_with_password_and_token(self):
+        nc = NATS()
+        nc.options.update(
+            verbose=False,
+            pedantic=False,
+            name=None,
+            no_echo=False,
+            user=None,
+            password="test-password",
+            token="test-token",
+        )
+        nc._auth_configured = True
+        nc._server_info["nonce"] = "test-nonce"
+        nc._user_jwt_cb = mock.Mock(return_value=b"test-jwt")
+
+        options = json.loads(nc._connect_command()[len(b"CONNECT ") :])
+
+        self.assertEqual(options["jwt"], "test-jwt")
+        self.assertNotIn("sig", options)
+        self.assertNotIn("nkey", options)
+        self.assertNotIn("user", options)
+        self.assertEqual(options["pass"], "test-password")
+        self.assertEqual(options["auth_token"], "test-token")
+        nc._user_jwt_cb.assert_called_once_with()
 
     def test_default_connect_command(self):
         nc = NATS()

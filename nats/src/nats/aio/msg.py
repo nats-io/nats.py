@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import datetime
-import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
@@ -134,11 +133,9 @@ class Msg:
         """
         self._check_reply()
         payload = Msg.Ack.Nak
-        json_args = dict()
         if delay:
-            json_args["delay"] = int(delay * 10**9)  # from seconds to ns
-        if json_args:
-            payload += b" " + json.dumps(json_args).encode()
+            delay_ns = int(delay * 10**9)
+            payload += b' {"delay":%d}' % delay_ns
         await self._client.publish(self.reply, payload)
         self._ackd = True
 

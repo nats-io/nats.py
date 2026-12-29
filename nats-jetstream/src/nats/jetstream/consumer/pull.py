@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from nats.jetstream.stream import Stream
 
 
+_PULL_REQUEST_ENCODER = json.JSONEncoder(separators=(",", ":"))
+
 logger = logging.getLogger(__name__)
 
 # Consecutive missed heartbeat windows before a stream is considered dead. One
@@ -430,7 +432,7 @@ class PullMessageStream(MessageStream):
 
         api_prefix = jetstream.api_prefix
         subject = f"{api_prefix}.CONSUMER.MSG.NEXT.{self._consumer.stream_name}.{self._consumer.name}"
-        payload = json.dumps(request).encode()
+        payload = _PULL_REQUEST_ENCODER.encode(request).encode()
 
         await jetstream.client.publish(subject, payload=payload, reply=self._subscription.subject)
 
@@ -888,7 +890,7 @@ class PullConsumer(Consumer):
 
         api_prefix = jetstream.api_prefix
         subject = f"{api_prefix}.CONSUMER.MSG.NEXT.{self.stream_name}.{self.name}"
-        payload = json.dumps(request).encode()
+        payload = _PULL_REQUEST_ENCODER.encode(request).encode()
 
         await jetstream.client.publish(subject, payload=payload, reply=inbox)
 

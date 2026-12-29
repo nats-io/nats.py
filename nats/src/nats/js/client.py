@@ -54,6 +54,8 @@ from nats.js.object_store import (
 if TYPE_CHECKING:
     from nats import NATS
 
+_PULL_REQUEST_ENCODER = json.JSONEncoder(separators=(",", ":"))
+
 NO_RESPONDERS_STATUS = "503"
 
 NATS_HDR_LINE = bytearray(b"NATS/1.0")
@@ -1273,7 +1275,7 @@ class JetStreamContext(JetStreamManager):
                 )
                 await self._nc.publish(
                     self._nms,
-                    json.dumps(next_req).encode(),
+                    _PULL_REQUEST_ENCODER.encode(next_req).encode(),
                     self._deliver,
                 )
 
@@ -1385,7 +1387,7 @@ class JetStreamContext(JetStreamManager):
             )
             await self._nc.publish(
                 self._nms,
-                json.dumps(next_req).encode(),
+                _PULL_REQUEST_ENCODER.encode(next_req).encode(),
                 self._deliver,
             )
             await asyncio.sleep(0)
@@ -1490,7 +1492,7 @@ class JetStreamContext(JetStreamManager):
                 )
                 await self._nc.publish(
                     self._nms,
-                    json.dumps(next_req).encode(),
+                    _PULL_REQUEST_ENCODER.encode(next_req).encode(),
                     self._deliver,
                 )
                 await asyncio.sleep(0)

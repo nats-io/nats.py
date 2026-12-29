@@ -1,10 +1,25 @@
 """Tests for JetStream consumer functionality."""
 
 import asyncio
+from unittest.mock import patch
 
 import pytest
 from nats.client import Client
 from nats.jetstream import ConsumerNotFoundError, JetStream
+
+
+@pytest.mark.asyncio
+async def test_compact_pull_and_nak_payloads(jetstream: JetStream):
+    stream = await jetstream.create_stream(name="compact", subjects=["compact"])
+    consumer = await stream.create_consumer(name="pull", ack_policy="explicit")
+    await jetstream.publish("compact", b"data")
+
+    with patch.object(jetstream.client, "publish", wraps=jetstream.client.publish) as publish:
+        batch = await consumer.fetch_nowait(max_messages=1)
+        messages = [msg async for msg in batch]
+        assert publish.call_args.kwargs["payload"] == b'{"batch":1,"no_wait":true}'
+        await messages[0].nak_with_delay(0.125)
+        assert publish.call_args.args[1] == b'-NAK {"delay":125000000}'
 
 
 @pytest.mark.asyncio

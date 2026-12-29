@@ -429,8 +429,21 @@ async def test_fetch_probe_does_not_linger():
     msgs = await sub.fetch(2, timeout=1, heartbeat=0.1)
 
     assert [msg.data for msg in msgs] == [b"one", b"two"]
-    probe = json.loads(nc.publish.call_args_list[0].args[1])
-    assert probe == {"batch": 2, "no_wait": True}
+    probe, lingering = [call.args[1] for call in nc.publish.call_args_list]
+    assert probe == b'{"batch":2,"no_wait":true}'
+    assert lingering == json.dumps(json.loads(lingering), separators=(",", ":")).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay, expected", [(None, b"-NAK"), (0, b"-NAK"), (0.125, b'-NAK {"delay":125000000}')])
+async def test_nak_payload(delay, expected):
+    nc = NATS()
+    nc.publish = mock.AsyncMock()
+    msg = Msg(nc, reply="$JS.ACK.stream.consumer.1.2.3.1700000000000000000.0")
+
+    await msg.nak(delay)
+
+    nc.publish.assert_awaited_once_with(msg.reply, expected)
 
 
 @pytest.mark.asyncio

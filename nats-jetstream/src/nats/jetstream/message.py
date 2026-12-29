@@ -279,7 +279,7 @@ class Message:
 
         # Convert delay to nanoseconds for NATS
         delay_ns = int(delay * 1_000_000_000)
-        payload = f'-NAK {{"delay": {delay_ns}}}'.encode()
+        payload = f'-NAK {{"delay":{delay_ns}}}'.encode()
         await self._jetstream.client.publish(self._reply, payload)
 
     async def in_progress(self) -> None:

@@ -38,6 +38,18 @@ DEFAULT_SUB_PENDING_MSGS_LIMIT = 512 * 1024
 DEFAULT_SUB_PENDING_BYTES_LIMIT = 128 * 1024 * 1024
 
 
+class _PendingQueue(asyncio.Queue):
+    def restore(self, get_task: asyncio.Task[Msg]) -> None:
+        """
+        Puts the message of a finished get() back in front, for when the
+        reader was cancelled before it could take the message.
+        """
+        if get_task.done() and not get_task.cancelled() and not get_task.exception():
+            # Not put_nowait(), the message is already counted as unfinished.
+            self._queue.appendleft(get_task.result())  # type: ignore
+            self._wakeup_next(self._getters)  # type: ignore
+
+
 class Subscription:
     """
     A Subscription represents interest in a particular subject.
@@ -86,7 +98,7 @@ class Subscription:
         # Per subscription message processor.
         self._pending_msgs_limit = pending_msgs_limit
         self._pending_bytes_limit = pending_bytes_limit
-        self._pending_queue: asyncio.Queue[Msg] = asyncio.Queue(maxsize=pending_msgs_limit)
+        self._pending_queue = _PendingQueue(maxsize=pending_msgs_limit)
         # If no callback, then this is a sync subscription which will
         # require tracking the next_msg calls inflight for cancelling.
         if cb is None:
@@ -199,6 +211,7 @@ class Subscription:
                 raise errors.ConnectionClosedError
             raise errors.TimeoutError
         except asyncio.CancelledError:
+            self._pending_queue.restore(future)
             if self._conn.is_closed:
                 raise errors.ConnectionClosedError
             if self._closed:
@@ -348,7 +361,7 @@ class Subscription:
 class _SubscriptionMessageIterator:
     def __init__(self, sub: Subscription) -> None:
         self._sub: Subscription = sub
-        self._queue: asyncio.Queue[Msg] = sub._pending_queue
+        self._queue: _PendingQueue = sub._pending_queue
         self._unsubscribed_future: asyncio.Future[bool] = asyncio.Future()
 
     def _cancel(self) -> None:
@@ -365,6 +378,7 @@ class _SubscriptionMessageIterator:
             finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             get_task.cancel()
+            self._queue.restore(get_task)
             raise
         sub = self._sub
 

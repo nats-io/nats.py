@@ -90,6 +90,29 @@ async def test_kv_keys_in_flight_entries_not_preempted_by_none():
 
 
 @pytest.mark.asyncio
+async def test_watch_cancelled_during_consumer_info_unsubscribes():
+    started = asyncio.Event()
+
+    async def blocked_info():
+        started.set()
+        await asyncio.Future()
+
+    sub = mock.MagicMock()
+    sub.consumer_info = mock.AsyncMock(side_effect=blocked_info)
+    sub.unsubscribe = mock.AsyncMock(side_effect=nats.errors.ConnectionClosedError)
+    js = mock.MagicMock()
+    js.subscribe = mock.AsyncMock(return_value=sub)
+    kv = KeyValue(name="TEST", stream="KV_TEST", pre="$KV.TEST.", js=js, direct=False)
+
+    task = asyncio.create_task(kv.watchall())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    sub.unsubscribe.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delivered_seq", [0, None])
 async def test_kv_keys_truly_empty_bucket_raises_no_keys_error(delivered_seq):
     sub = mock.MagicMock()

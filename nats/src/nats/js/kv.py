@@ -612,11 +612,10 @@ class KeyValue:
             headers_only=meta_only,
             inactive_threshold=inactive_threshold,
         )
-        await asyncio.sleep(0)
-
-        # Check from consumer info what is the number of messages
-        # awaiting to be consumed to send the initial signal marker.
         try:
+            await asyncio.sleep(0)
+            # Check from consumer info what is the number of messages
+            # awaiting to be consumed to send the initial signal marker.
             cinfo = await watcher._sub.consumer_info()
             watcher._pending = cinfo.num_pending
 
@@ -631,9 +630,11 @@ class KeyValue:
             if cinfo.num_pending == 0 and server_delivered == 0 and received == 0:
                 await watcher._updates.put(None)
                 watcher._init_done = True
-        except Exception as err:
+        except BaseException:
+            # Until watch returns, the caller has no watcher to stop on cancellation.
             init_setup.cancel()
-            await watcher._sub.unsubscribe()
-            raise err
+            with suppress(Exception):
+                await watcher._sub.unsubscribe()
+            raise
 
         return watcher

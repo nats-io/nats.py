@@ -327,9 +327,11 @@ class ObjectStore:
                 await self._js.publish(chunk_subj, payload)
                 sent += 1
                 total += n
-            except Exception as err:
+            except (Exception, asyncio.CancelledError):
+                # Metadata has not been published yet, so the new subject
+                # contains only chunks of this incomplete upload.
                 await self._js.purge_stream(self._stream, subject=chunk_subj)
-                raise err
+                raise
 
         sha = h.digest()
         info.size = total

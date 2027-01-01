@@ -463,6 +463,39 @@ async def test_keys_empty_bucket(jetstream: JetStream):
     assert keys == []
 
 
+@pytest.mark.parametrize("scan", ["keys", "keys_deleted", "history", "history_purged", "purge_deletes"])
+async def test_finite_scan_releases_resources(jetstream: JetStream, client: Client, scan: str):
+    kv = await create_key_value(jetstream, KeyValueConfig(bucket="SCAN", history=5))
+    await kv.put("a", b"one")
+    if scan == "keys":
+        await kv.put("b", b"two")
+    elif scan in ("keys_deleted", "purge_deletes"):
+        await kv.delete("z")
+    elif scan == "history":
+        await kv.put("a", b"two")
+    else:
+        await kv.purge("a")
+
+    async def resources():
+        consumers = [name async for name in jetstream.consumer_names("KV_SCAN")]
+        inboxes = sum(sub._subject.startswith("_INBOX.") for sub in client._subscriptions.values())
+        return len(consumers), inboxes
+
+    before = await resources()
+    if scan.startswith("keys"):
+        keys = [key async for key in await kv.keys()]
+        assert keys == (["a", "b"] if scan == "keys" else ["a"])
+    elif scan.startswith("history"):
+        entries = [entry async for entry in await kv.history("a")]
+        assert [(entry.value, entry.operation) for entry in entries] == (
+            [(b"one", KeyValueOp.PUT), (b"two", KeyValueOp.PUT)] if scan == "history" else [(b"", KeyValueOp.PURGE)]
+        )
+    else:
+        await kv.purge_deletes(older_than=timedelta(seconds=-1))
+
+    assert await resources() == before
+
+
 async def test_keys_list(jetstream: JetStream):
     """Keys returns unique active keys."""
     kv = await create_key_value(jetstream, KeyValueConfig(bucket="KVS", history=2))

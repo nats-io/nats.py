@@ -13,7 +13,7 @@ from typing import Literal
 
 from nats.client.errors import StatusError
 from nats.jetstream import JetStream, Stream, StreamConfig, StreamInfo
-from nats.jetstream.consumer import Consumer, OrderedConsumerConfig
+from nats.jetstream.consumer import Consumer, MessageStream, OrderedConsumerConfig
 from nats.jetstream.errors import JetStreamError, MessageNotFoundError, StreamNotFoundError
 from nats.jetstream.stream import Placement, Republish, StreamSource
 from nats.key_value.errors import (
@@ -304,7 +304,7 @@ class KeyHistory(AsyncIterator[KeyValueEntry]):
     """Iterates all historical revisions for a key. Finite — stops when all entries are delivered."""
 
     def __init__(
-        self, consumer: Consumer, messages: AsyncIterator, prefix: str, bucket: str, *, done: bool = False
+        self, consumer: Consumer, messages: MessageStream | None, prefix: str, bucket: str, *, done: bool = False
     ) -> None:
         self._consumer = consumer
         self._messages = messages
@@ -316,6 +316,7 @@ class KeyHistory(AsyncIterator[KeyValueEntry]):
         if self._done:
             raise StopAsyncIteration
 
+        assert self._messages is not None
         while True:
             msg = await self._messages.__anext__()
 
@@ -328,6 +329,10 @@ class KeyHistory(AsyncIterator[KeyValueEntry]):
 
             if msg.metadata.num_pending == 0:
                 self._done = True
+                try:
+                    await self._messages.stop()
+                finally:
+                    await self._consumer.close()
 
             return KeyValueEntry(
                 bucket=self._bucket,
@@ -343,7 +348,7 @@ class KeyHistory(AsyncIterator[KeyValueEntry]):
 class KeyLister(AsyncIterator[str]):
     """Iterates active (non-deleted) key names. Finite — stops when all keys are delivered."""
 
-    def __init__(self, consumer: Consumer, messages: AsyncIterator, prefix: str, *, done: bool = False) -> None:
+    def __init__(self, consumer: Consumer, messages: MessageStream | None, prefix: str, *, done: bool = False) -> None:
         self._consumer = consumer
         self._messages = messages
         self._prefix = prefix
@@ -353,6 +358,7 @@ class KeyLister(AsyncIterator[str]):
         if self._done:
             raise StopAsyncIteration
 
+        assert self._messages is not None
         while True:
             msg = await self._messages.__anext__()
 
@@ -365,6 +371,10 @@ class KeyLister(AsyncIterator[str]):
 
             if msg.metadata.num_pending == 0:
                 self._done = True
+                try:
+                    await self._messages.stop()
+                finally:
+                    await self._consumer.close()
 
             if is_delete:
                 if self._done:
@@ -603,7 +613,7 @@ class KeyValue:
 
         delete_markers: list[KeyValueEntry] = []
         if info.num_pending > 0:
-            hist = KeyHistory(consumer, (await consumer.messages()).__aiter__(), self._pre, self._name)
+            hist = KeyHistory(consumer, await consumer.messages(), self._pre, self._name)
             async for entry in hist:
                 if entry.operation in (KeyValueOp.DELETE, KeyValueOp.PURGE):
                     delete_markers.append(entry)
@@ -813,10 +823,10 @@ class KeyValue:
 
         if done:
             await consumer.close()
-            return KeyLister(consumer, iter([]), self._pre, done=True)
+            return KeyLister(consumer, None, self._pre, done=True)
 
         messages = await consumer.messages()
-        return KeyLister(consumer, messages.__aiter__(), self._pre)
+        return KeyLister(consumer, messages, self._pre)
 
     async def history(self, key: str) -> KeyHistory:
         """Get all historical revisions for a key.
@@ -844,10 +854,10 @@ class KeyValue:
 
         if done:
             await consumer.close()
-            return KeyHistory(consumer, iter([]), self._pre, self._name, done=True)
+            return KeyHistory(consumer, None, self._pre, self._name, done=True)
 
         messages = await consumer.messages()
-        return KeyHistory(consumer, messages.__aiter__(), self._pre, self._name)
+        return KeyHistory(consumer, messages, self._pre, self._name)
 
 
 async def create_key_value(js: JetStream, config: KeyValueConfig) -> KeyValue:

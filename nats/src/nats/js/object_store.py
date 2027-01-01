@@ -17,6 +17,7 @@ import base64
 import io
 import json
 import re
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -208,42 +209,47 @@ class ObjectStore:
             ordered_consumer=True,
         )
 
-        h = sha256()
+        try:
+            h = sha256()
 
-        executor = None
-        executor_fn = None
-        if writeinto:
-            executor = asyncio.get_running_loop().run_in_executor
-            if hasattr(writeinto, "buffer"):
-                executor_fn = writeinto.buffer.write
-            else:
-                executor_fn = writeinto.write
+            executor = None
+            executor_fn = None
+            if writeinto:
+                executor = asyncio.get_running_loop().run_in_executor
+                if hasattr(writeinto, "buffer"):
+                    executor_fn = writeinto.buffer.write
+                else:
+                    executor_fn = writeinto.write
 
-        # Collect the chunks and join them once at the end: appending to a
-        # bytes object copies everything received so far on every chunk,
-        # which made get() quadratic in the object size.
-        chunks = []
-        async for msg in sub._message_iterator:
-            if executor:
-                await executor(None, executor_fn, msg.data)
-            else:
-                chunks.append(msg.data)
-            h.update(msg.data)
+            # Collect the chunks and join them once at the end: appending to a
+            # bytes object copies everything received so far on every chunk,
+            # which made get() quadratic in the object size.
+            chunks = []
+            async for msg in sub._message_iterator:
+                if executor:
+                    await executor(None, executor_fn, msg.data)
+                else:
+                    chunks.append(msg.data)
+                h.update(msg.data)
 
-            # Check if we are done.
-            if msg.metadata.num_pending == 0:
+                # Check if we are done.
+                if msg.metadata.num_pending == 0:
+                    await sub.unsubscribe()
+
+                    # Make sure the digest matches.
+                    sha = h.digest()
+                    digest_str = info.digest.replace(OBJ_DIGEST_TYPE, "").replace(OBJ_DIGEST_TYPE.upper(), "")
+                    rsha = base64.urlsafe_b64decode(digest_str)
+                    if not sha == rsha:
+                        raise DigestMismatchError
+
+            if chunks:
+                result.data = b"".join(chunks)
+            return result
+        except BaseException:
+            with suppress(BaseException):
                 await sub.unsubscribe()
-
-                # Make sure the digest matches.
-                sha = h.digest()
-                digest_str = info.digest.replace(OBJ_DIGEST_TYPE, "").replace(OBJ_DIGEST_TYPE.upper(), "")
-                rsha = base64.urlsafe_b64decode(digest_str)
-                if not sha == rsha:
-                    raise DigestMismatchError
-
-        if chunks:
-            result.data = b"".join(chunks)
-        return result
+            raise
 
     async def put(
         self,

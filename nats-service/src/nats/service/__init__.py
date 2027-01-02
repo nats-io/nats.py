@@ -401,6 +401,7 @@ class Service(AbstractAsyncContextManager["Service"]):
         "_prefix",
         "_started",
         "_stopping",
+        "_stop_requested",
         "_stopped",
         "_endpoints",
         "_control_subscriptions",
@@ -438,6 +439,7 @@ class Service(AbstractAsyncContextManager["Service"]):
         self._running = False
         self._start_lock = asyncio.Lock()
         self._stopping = False
+        self._stop_requested = False
         self._stopped = asyncio.Event()
         self._endpoints: list[_Endpoint] = []
         self._control_subscriptions: list[Subscription] = []
@@ -468,7 +470,7 @@ class Service(AbstractAsyncContextManager["Service"]):
         # Serialize starts so a concurrent caller waits for the control
         # subscriptions instead of returning while they are still being made.
         async with self._start_lock:
-            if self._stopped.is_set():
+            if self._stop_requested or self._stopped.is_set():
                 raise RuntimeError("service is stopped")
             if not self._running:
                 # Only marked running once _start succeeds; a failed start rolls
@@ -567,27 +569,28 @@ class Service(AbstractAsyncContextManager["Service"]):
         metadata: dict[str, str] | None,
         handler: Handler,
     ) -> None:
-        if self._stopped.is_set():
-            raise RuntimeError("service is stopped")
-        if not self._running:
-            raise RuntimeError("service is not started; await it or enter it as an async context manager")
-        _validate_name(name)
-        _validate_subject(subject)
-        if _is_reserved_subject(subject, self._prefix):
-            raise ValueError(f"subject cannot be under the reserved prefix '{self._prefix}'")
-        resolved_queue_group = queue_group if queue_group is not None else self._queue_group
-        if resolved_queue_group != NO_QUEUE_GROUP:
-            _validate_queue_group(resolved_queue_group)
-        endpoint = _Endpoint(
-            self,
-            name=name,
-            subject=subject,
-            queue_group=resolved_queue_group,
-            metadata=dict(metadata) if metadata else {},
-            handler=handler,
-        )
-        await endpoint._start()
-        self._endpoints.append(endpoint)
+        async with self._start_lock:
+            if self._stop_requested or self._stopped.is_set():
+                raise RuntimeError("service is stopped")
+            if not self._running:
+                raise RuntimeError("service is not started; await it or enter it as an async context manager")
+            _validate_name(name)
+            _validate_subject(subject)
+            if _is_reserved_subject(subject, self._prefix):
+                raise ValueError(f"subject cannot be under the reserved prefix '{self._prefix}'")
+            resolved_queue_group = queue_group if queue_group is not None else self._queue_group
+            if resolved_queue_group != NO_QUEUE_GROUP:
+                _validate_queue_group(resolved_queue_group)
+            endpoint = _Endpoint(
+                self,
+                name=name,
+                subject=subject,
+                queue_group=resolved_queue_group,
+                metadata=dict(metadata) if metadata else {},
+                handler=handler,
+            )
+            await endpoint._start()
+            self._endpoints.append(endpoint)
 
     def info(self) -> ServiceInfo:
         """Snapshot of the discovery info advertised by the service."""
@@ -647,6 +650,11 @@ class Service(AbstractAsyncContextManager["Service"]):
         """Drain all subscriptions and mark the service as stopped."""
         if self._stopped.is_set():
             return
+        self._stop_requested = True
+        # Wait for any setup in progress, but release the lock before draining
+        # handlers, which may themselves try to register an endpoint.
+        async with self._start_lock:
+            pass
         self._stopping = True
 
         for endpoint in self._endpoints:

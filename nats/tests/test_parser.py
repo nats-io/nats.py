@@ -263,3 +263,33 @@ class ProtocolParserTest(unittest.TestCase):
             self.assertEqual(ps.state, AWAITING_CONTROL_LINE)
             await ps.parse(b"\r\n\r\n")
             await ps.parse(b"\r\n\r\n")
+
+    @async_test
+    async def test_parse_hmsg_header_exceeds_total(self):
+        nc = MockNatsClient()
+        ps = Parser(nc)
+        with self.assertRaises(ProtocolError):
+            await ps.parse(b"HMSG foo 1 20 10\r\n0123456789\r\n")
+
+    @async_test
+    async def test_parse_hmsg_numeric_payload(self):
+        nc = MockNatsClient()
+        received = []
+
+        async def _process_msg(sid, subject, reply, payload, hdr):
+            received.append((sid, subject, reply, payload, hdr))
+
+        nc._process_msg = _process_msg
+        ps = Parser(nc)
+        await ps.parse(b"HMSG foo 1 0 5\r\n12345\r\n")
+        self.assertEqual(len(ps.buf), 0)
+        self.assertEqual(ps.state, AWAITING_CONTROL_LINE)
+        self.assertEqual(received, [(1, b"foo", b"", b"12345", None)])
+
+    @async_test
+    async def test_parse_err_without_message(self):
+        nc = MockNatsClient()
+        ps = Parser(nc)
+        await ps.parse(b"-ERR \r\n")
+        self.assertEqual(len(ps.buf), 0)
+        self.assertEqual(ps.state, AWAITING_CONTROL_LINE)

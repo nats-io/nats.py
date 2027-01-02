@@ -23,8 +23,10 @@ from typing import Any, Dict
 
 from nats.errors import ProtocolError
 
-MSG_RE = re.compile(b"\\AMSG\\s+([^\\s]+)\\s+([^\\s]+)\\s+(([^\\s]+)[^\\S\r\n]+)?(\\d+)\r\n")
-HMSG_RE = re.compile(b"\\AHMSG\\s+([^\\s]+)\\s+([^\\s]+)\\s+(([^\\s]+)[^\\S\r\n]+)?([\\d]+)\\s+(\\d+)\r\n")
+MSG_RE = re.compile(b"\\AMSG[^\\S\r\n]+([^\\s]+)[^\\S\r\n]+([^\\s]+)[^\\S\r\n]+(([^\\s]+)[^\\S\r\n]+)?(\\d+)\r\n")
+HMSG_RE = re.compile(
+    b"\\AHMSG[^\\S\r\n]+([^\\s]+)[^\\S\r\n]+([^\\s]+)[^\\S\r\n]+(([^\\s]+)[^\\S\r\n]+)?([\\d]+)[^\\S\r\n]+(\\d+)\r\n"
+)
 OK_RE = re.compile(b"\\A\\+OK\\s*\r\n")
 ERR_RE = re.compile(b"\\A-ERR\\s+('.+')?\r\n")
 PING_RE = re.compile(b"\\APING\\s*\r\n")
@@ -114,14 +116,19 @@ class Parser:
                 if msg:
                     try:
                         subject, sid, _, reply, header_size, needed_bytes = msg.groups()
+                        sid_int = int(sid)
+                        needed = int(needed_bytes)
+                        header_needed = int(header_size)
+                        if header_needed > needed:
+                            raise ProtocolError("nats: malformed MSG")
                         self.msg_arg["subject"] = subject
-                        self.msg_arg["sid"] = int(sid)
+                        self.msg_arg["sid"] = sid_int
                         if reply:
                             self.msg_arg["reply"] = reply
                         else:
                             self.msg_arg["reply"] = b""
-                        self.needed = int(needed_bytes)
-                        self.header_needed = int(header_size)
+                        self.needed = needed
+                        self.header_needed = header_needed
                         del self.buf[: msg.end()]
                         self.state = AWAITING_MSG_PAYLOAD
                         continue
@@ -137,9 +144,9 @@ class Parser:
                 err = ERR_RE.match(self.buf)
                 if err:
                     err_msg = err.groups()
-                    emsg = err_msg[0].decode().lower()
-                    await self.nc._process_err(emsg)
+                    emsg = err_msg[0].decode().lower() if err_msg[0] is not None else ""
                     del self.buf[: err.end()]
+                    await self.nc._process_err(emsg)
                     continue
 
                 ping = PING_RE.match(self.buf)

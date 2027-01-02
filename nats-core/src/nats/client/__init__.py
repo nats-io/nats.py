@@ -1640,7 +1640,7 @@ class Client(AbstractAsyncContextManager["Client"]):
         Args:
             subject: The subject to send the request to
             payload: The request payload as bytes
-            timeout: How long to wait for a response (default: 2.0 seconds)
+            timeout: How long to wait for a response (default: 5.0 seconds)
             headers: Optional headers to include with the request
             return_on_error: If False (default), raises StatusError for error responses.
                            If True, returns the error response as a normal Message.

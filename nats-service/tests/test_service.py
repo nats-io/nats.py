@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 import pytest
 from nats.client import Client
+from nats.client.errors import NoRespondersError
 from nats.service import (
     DEFAULT_PREFIX,
     DEFAULT_QUEUE_GROUP,
@@ -357,6 +358,95 @@ async def test_stop_is_idempotent(client: Client) -> None:
     await service.stop()
     await service.stop()
     assert service.stopped
+
+
+@pytest.mark.parametrize("setup", ["startup", "endpoint"])
+async def test_stop_waits_for_in_progress_setup(client: Client, monkeypatch: pytest.MonkeyPatch, setup: str) -> None:
+    service = add_service(client, name="svc", version="0.1.0")
+    if setup == "endpoint":
+        await service
+    real_subscribe = client.subscribe
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_subscribe(*args, **kwargs):
+        subscription = await real_subscribe(*args, **kwargs)
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return subscription
+
+    monkeypatch.setattr(client, "subscribe", gated_subscribe)
+    operation = asyncio.create_task(
+        service._ensure_started() if setup == "startup" else service.add_endpoint("echo", _echo)
+    )
+    await asyncio.wait_for(entered.wait(), 1)
+    stopping = asyncio.create_task(service.stop())
+    await asyncio.sleep(0)
+    assert not stopping.done()
+    late = asyncio.create_task(service.add_endpoint("late", _echo))
+    release.set()
+    await asyncio.wait_for(asyncio.gather(operation, stopping), 2)
+    with pytest.raises(RuntimeError, match="service is stopped"):
+        await asyncio.wait_for(late, 1)
+    assert service.stopped
+    assert not client._subscriptions
+
+    monkeypatch.setattr(client, "subscribe", real_subscribe)
+    for subject in (control_subject("PING", name="svc"), "echo"):
+        with pytest.raises(NoRespondersError):
+            await client.request(subject, b"", timeout=1)
+
+
+async def test_handler_can_attempt_registration_while_stopping(client: Client) -> None:
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+    service = await add_service(client, name="svc", version="0.1.0")
+
+    async def handler(request: Request) -> None:
+        entered.set()
+        await proceed.wait()
+        with pytest.raises(RuntimeError, match="service is stopped"):
+            await service.add_endpoint("late", _echo)
+        await request.respond(b"done")
+
+    await service.add_endpoint("slow", handler)
+    response = asyncio.create_task(client.request("slow", b"", timeout=2))
+    await asyncio.wait_for(entered.wait(), 1)
+    stopping = asyncio.create_task(service.stop())
+    await asyncio.sleep(0)
+    proceed.set()
+    assert (await asyncio.wait_for(response, 2)).data == b"done"
+    await asyncio.wait_for(stopping, 2)
+
+
+async def test_stop_during_failed_start(client: Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = add_service(client, name="svc", version="0.1.0")
+    real_subscribe = client.subscribe
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def failing_subscribe(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            entered.set()
+            await release.wait()
+            raise RuntimeError("subscribe boom")
+        return await real_subscribe(*args, **kwargs)
+
+    monkeypatch.setattr(client, "subscribe", failing_subscribe)
+    starting = asyncio.create_task(service._ensure_started())
+    await asyncio.wait_for(entered.wait(), 1)
+    stopping = asyncio.create_task(service.stop())
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(RuntimeError, match="subscribe boom"):
+        await asyncio.wait_for(starting, 2)
+    await asyncio.wait_for(stopping, 2)
+    assert service.stopped
+    assert not client._subscriptions
 
 
 async def test_stop_drains_in_flight_requests(client: Client) -> None:
